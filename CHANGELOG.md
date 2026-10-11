@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [aistudio-folders - 1.8.9] - 2026-10-11
+### Fixed
+- **Bypass CSP in Firefox & Chromium**: added `// @inject-into content` to run in isolated Content Script context, eliminating inline script CSP blocks (`script-src-elem`).
+- **Iframe Isolation**: added `// @noframes` and `window.self !== window.top` guard to prevent hijacking by background Google iframes (`bscframe`).
+- **Gecko safeExport**: added Firefox `safeExport` / `exportFunction` wrapper for non-conflicting network interception.
+- **Failsafe UI Launch**: added multi-event (`DOMContentLoaded` + `load`) and 600ms fallback timer to guarantee UI initialization in SPAs.
+
 ## [aistudio-folders - 1.8.8] - 2026-10-05
 ### Fixed
 - **Protobuf-Native Drive Sync**: fixed `CreatePrompt` / `UpdatePrompt` HTTP 400 error by preserving Google MakerSuite protobuf envelopes via `findAndReplaceSyncPayload()`.

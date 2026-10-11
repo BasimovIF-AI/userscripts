@@ -1,10 +1,12 @@
 // ==UserScript==
 // @name         Google AI Studio: Full-Text Search & Folders
 // @namespace    https://github.com/vibe-coding/aistudio-enhancer
-// @version      1.8.8
+// @version      1.8.9
 // @description  Полнотекстовый поиск по всем сообщениям (пользователь, ИИ, размышления), иерархические папки диалогов и автоматическая облачная синхронизация в реальном времени через Google Диск
 // @author       Senior Software Engineer
 // @match        https://aistudio.google.com/*
+// @noframes
+// @inject-into   content
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_registerMenuCommand
@@ -15,7 +17,12 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '1.8.8';
+  // Prevent execution inside hidden background iframes (e.g. bscframe)
+  if (typeof window !== 'undefined' && window.self !== window.top) {
+    return;
+  }
+
+  const SCRIPT_VERSION = '1.8.9';
   const DB_NAME = 'AIStudioEnhancedDB';
   const DB_VERSION = 1;
   const RPC_BASE_URL = 'https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService';
@@ -992,81 +999,109 @@
   // =========================================================================
 
   function setupNetworkInterception() {
-    const originalFetch = win.fetch;
-    win.fetch = async function (...args) {
-      const [resource, config] = args;
-      const url = typeof resource === 'string' ? resource : resource?.url || '';
-
-      if (url.includes('alkalimakersuite-pa.clients6.google.com')) {
-        const headers = config?.headers || {};
-        const normalizedHeaders = {};
-        if (headers instanceof Headers) {
-          headers.forEach((v, k) => { normalizedHeaders[k] = v; });
-        } else if (Array.isArray(headers)) {
-          headers.forEach(([k, v]) => { normalizedHeaders[k] = v; });
-        } else if (typeof headers === 'object') {
-          Object.assign(normalizedHeaders, headers);
-        }
-        apiClient.learnHeaders(url, normalizedHeaders);
-
-        if (config?.body && typeof config.body === 'string' && (url.includes('CreatePrompt') || url.includes('UpdatePrompt'))) {
-          try {
-            localStorage.setItem('AIS_LAST_RPC_BODY', config.body);
-          } catch (e) {}
-        }
-
-        // If sync was waiting for session auth, trigger it now
-        if (driveSync && driveSync.lastSyncStatus === 'idle') {
-          driveSync.triggerAutoSync();
-        }
-      }
-
-      const response = await originalFetch.apply(this, args);
-
-      if (url.includes('alkalimakersuite-pa.clients6.google.com')) {
+    function safeExport(fn, target) {
+      if (typeof exportFunction === 'function') {
         try {
-          const clone = response.clone();
-          clone.text().then((text) => {
-            handleApiResponse(url, text);
-          }).catch(() => {});
-        } catch (e) {}
-      }
-
-      return response;
-    };
-
-    const originalOpen = win.XMLHttpRequest.prototype.open;
-    const originalSetRequestHeader = win.XMLHttpRequest.prototype.setRequestHeader;
-    const originalSend = win.XMLHttpRequest.prototype.send;
-
-    win.XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-      this._ais_url = typeof url === 'string' ? url : '';
-      this._ais_headers = {};
-      return originalOpen.apply(this, [method, url, ...rest]);
-    };
-
-    win.XMLHttpRequest.prototype.setRequestHeader = function (header, value) {
-      if (this._ais_headers) {
-        this._ais_headers[header] = value;
-      }
-      return originalSetRequestHeader.apply(this, [header, value]);
-    };
-
-    win.XMLHttpRequest.prototype.send = function (body) {
-      if (this._ais_url && this._ais_url.includes('alkalimakersuite-pa.clients6.google.com')) {
-        if (this._ais_headers) {
-          apiClient.learnHeaders(this._ais_url, this._ais_headers);
+          return exportFunction(fn, target);
+        } catch (e) {
+          return fn;
         }
-        this.addEventListener('load', () => {
-          try {
-            if (this.responseText) {
-              handleApiResponse(this._ais_url, this.responseText);
-            }
-          } catch (e) {}
-        });
       }
-      return originalSend.apply(this, [body]);
-    };
+      return fn;
+    }
+
+    try {
+      if (win.fetch) {
+        const originalFetch = win.fetch;
+        const myFetch = async function (...args) {
+          const [resource, config] = args;
+          const url = typeof resource === 'string' ? resource : resource?.url || '';
+
+          if (url.includes('alkalimakersuite-pa.clients6.google.com')) {
+            const headers = config?.headers || {};
+            const normalizedHeaders = {};
+            if (headers instanceof Headers) {
+              headers.forEach((v, k) => { normalizedHeaders[k] = v; });
+            } else if (Array.isArray(headers)) {
+              headers.forEach(([k, v]) => { normalizedHeaders[k] = v; });
+            } else if (typeof headers === 'object') {
+              Object.assign(normalizedHeaders, headers);
+            }
+            apiClient.learnHeaders(url, normalizedHeaders);
+
+            if (config?.body && typeof config.body === 'string' && (url.includes('CreatePrompt') || url.includes('UpdatePrompt'))) {
+              try {
+                localStorage.setItem('AIS_LAST_RPC_BODY', config.body);
+              } catch (e) {}
+            }
+
+            // If sync was waiting for session auth, trigger it now
+            if (driveSync && driveSync.lastSyncStatus === 'idle') {
+              driveSync.triggerAutoSync();
+            }
+          }
+
+          const response = await originalFetch.apply(this, args);
+
+          if (url.includes('alkalimakersuite-pa.clients6.google.com')) {
+            try {
+              const clone = response.clone();
+              clone.text().then((text) => {
+                handleApiResponse(url, text);
+              }).catch(() => {});
+            } catch (e) {}
+          }
+
+          return response;
+        };
+        win.fetch = safeExport(myFetch, win);
+      }
+    } catch (err) {
+      console.warn('[AIS Enhancer] Fetch interception setup warning:', err);
+    }
+
+    try {
+      if (win.XMLHttpRequest && win.XMLHttpRequest.prototype) {
+        const originalOpen = win.XMLHttpRequest.prototype.open;
+        const originalSetRequestHeader = win.XMLHttpRequest.prototype.setRequestHeader;
+        const originalSend = win.XMLHttpRequest.prototype.send;
+
+        const myOpen = function (method, url, ...rest) {
+          this._ais_url = typeof url === 'string' ? url : '';
+          this._ais_headers = {};
+          return originalOpen.apply(this, [method, url, ...rest]);
+        };
+
+        const mySetHeader = function (header, value) {
+          if (this._ais_headers) {
+            this._ais_headers[header] = value;
+          }
+          return originalSetRequestHeader.apply(this, [header, value]);
+        };
+
+        const mySend = function (body) {
+          if (this._ais_url && this._ais_url.includes('alkalimakersuite-pa.clients6.google.com')) {
+            if (this._ais_headers) {
+              apiClient.learnHeaders(this._ais_url, this._ais_headers);
+            }
+            this.addEventListener('load', () => {
+              try {
+                if (this.responseText) {
+                  handleApiResponse(this._ais_url, this.responseText);
+                }
+              } catch (e) {}
+            });
+          }
+          return originalSend.apply(this, [body]);
+        };
+
+        win.XMLHttpRequest.prototype.open = safeExport(myOpen, win.XMLHttpRequest.prototype);
+        win.XMLHttpRequest.prototype.setRequestHeader = safeExport(mySetHeader, win.XMLHttpRequest.prototype);
+        win.XMLHttpRequest.prototype.send = safeExport(mySend, win.XMLHttpRequest.prototype);
+      }
+    } catch (err) {
+      console.warn('[AIS Enhancer] XHR interception setup warning:', err);
+    }
   }
 
   async function handleApiResponse(url, rawText) {
@@ -2938,22 +2973,24 @@
     }
 
     init() {
-      this.injectStyles();
-      this.detectAiStudioTheme();
-      this.createLauncher();
-      this.createModal();
-      this.registerShortcuts();
-      this.observeChatNavigation();
-      this.observeNavigation();
-      this.checkCloudSyncOnLoad();
+      try { this.injectStyles(); } catch (e) { console.warn('[AIS Enhancer] injectStyles warning:', e); }
+      try { this.detectAiStudioTheme(); } catch (e) { console.warn('[AIS Enhancer] detectTheme warning:', e); }
+      try { this.createLauncher(); } catch (e) { console.warn('[AIS Enhancer] createLauncher warning:', e); }
+      try { this.createModal(); } catch (e) { console.warn('[AIS Enhancer] createModal warning:', e); }
+      try { this.registerShortcuts(); } catch (e) { console.warn('[AIS Enhancer] registerShortcuts warning:', e); }
+      try { this.observeChatNavigation(); } catch (e) { console.warn('[AIS Enhancer] observeChat warning:', e); }
+      try { this.observeNavigation(); } catch (e) { console.warn('[AIS Enhancer] observeNav warning:', e); }
+      try { this.checkCloudSyncOnLoad(); } catch (e) { console.warn('[AIS Enhancer] checkCloudSync warning:', e); }
     }
 
     injectStyles() {
       if (document.getElementById('ais-enhanced-styles')) return;
+      const target = document.head || document.documentElement || document.body;
+      if (!target) return;
       const style = document.createElement('style');
       style.id = 'ais-enhanced-styles';
       style.textContent = UI_STYLES;
-      document.head.appendChild(style);
+      target.appendChild(style);
     }
 
     detectAiStudioTheme() {
@@ -5285,10 +5322,26 @@
 
   function init() {
     setupNetworkInterception();
+
+    let uiStarted = false;
+    const startUi = () => {
+      if (uiStarted) return;
+      uiStarted = true;
+      try {
+        uiManager.init();
+        console.log(`[AIS Enhancer] v${SCRIPT_VERSION} initialized successfully.`);
+      } catch (e) {
+        console.error('[AIS Enhancer] UI initialization error:', e);
+      }
+    };
+
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', () => uiManager.init());
+      document.addEventListener('DOMContentLoaded', startUi);
+      window.addEventListener('load', startUi);
+      // Failsafe timer: in case events fired earlier or were delayed by userscript loader
+      setTimeout(startUi, 600);
     } else {
-      uiManager.init();
+      startUi();
     }
   }
 

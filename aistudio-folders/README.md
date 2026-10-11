@@ -1,6 +1,6 @@
 # Google AI Studio: Full-Text Search & Folders (Tampermonkey Userscript)
 
-**Версия:** `1.8.8`  
+**Версия:** `1.8.9`  
 **Поддерживаемый ресурс:** [https://aistudio.google.com](https://aistudio.google.com)  
 **Менеджеры скриптов:** Tampermonkey, Violentmonkey
 

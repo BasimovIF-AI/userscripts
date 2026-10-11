@@ -5,6 +5,19 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.0.0/),
 и проект придерживается [Семантического версионирования (SemVer)](https://semver.org/lang/ru/).
 
+## [1.8.9] - 2026-10-11
+
+### Fixed
+- **Обход жесткой политики CSP в Firefox и Chromium (`@inject-into content`):**
+  - Добавлена мета-директива `// @inject-into content`, переводящая выполнение скрипта в защищенный изолированный контекст Content Script браузера. Устранена блокировка `Content-Security-Policy: Параметры страницы заблокировали выполнение inline-скрипта (script-src-elem)`.
+- **Изоляция от служебных фреймов (`@noframes` и `window.self === window.top`):**
+  - Добавлена мета-директива `// @noframes` и программная проверка верхнего окна `window.self !== window.top`. Исключено ложное внедрение в скрытые Google-фреймы (`bscframe`), приводившее к перехвату меню Tampermonkey и неотображению интерфейса в основном окне.
+- **Поддержка Firefox Gecko (`safeExport`):**
+  - Интегрирована функция `safeExport` через `exportFunction` для перехвата `win.fetch` и `win.XMLHttpRequest` в среде Firefox без конфликтов с Xray Vision.
+- **Отказоустойчивый запуск UI (Failsafe Ready):**
+  - В метод `init()` добавлена тройная защита жизненного цикла: подписка на `DOMContentLoaded`, событие `load` и таймер-страховка на 600 мс (предотвращает зависание скрипта при пропуске событий в SPA).
+  - Каждый шаг `uiManager.init()` обернут в индивидуальный блок `try...catch` для защиты от прерывания цепочки инициализации.
+
 ## [1.8.8] - 2026-10-05
 
 ### Added
