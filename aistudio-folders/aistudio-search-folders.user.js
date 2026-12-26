@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         Google AI Studio: Full-Text Search & Folders
 // @namespace    https://github.com/vibe-coding/aistudio-enhancer
-// @version      1.8.9
+// @version      1.10.5
 // @description  Полнотекстовый поиск по всем сообщениям (пользователь, ИИ, размышления), иерархические папки диалогов и автоматическая облачная синхронизация в реальном времени через Google Диск
 // @author       Senior Software Engineer
 // @match        https://aistudio.google.com/*
 // @noframes
-// @inject-into   content
+// @sandbox      JavaScript
+// @inject-into  content
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_registerMenuCommand
@@ -22,11 +23,26 @@
     return;
   }
 
-  const SCRIPT_VERSION = '1.8.9';
+  const SCRIPT_VERSION = '1.10.5';
+  console.log(`[AIS Enhancer] Booting v${SCRIPT_VERSION} (top=${window.self === window.top}, state=${document.readyState})`);
   const DB_NAME = 'AIStudioEnhancedDB';
   const DB_VERSION = 1;
-  const RPC_BASE_URL = 'https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService';
+  const RPC_HOST = 'alkalimakersuite-pa.clients6.google.com';
+  const RPC_BASE_URL = `https://${RPC_HOST}/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService`;
   const SYNC_PROMPT_TITLE = '[AI Studio Enhancer Sync]';
+  const SYNC_PAYLOAD_PREFIX = 'AIS_SYNC_PAYLOAD::';
+  const DEFAULT_FOLDER_COLOR = '#1a73e8';
+  const SEL_NAV = 'ms-nav-items-main-v2, nav .flat-left-nav, nav';
+  const SEL_TABLE = 'table.library-table, table[role="table"]';
+  const isLibraryPage = () => window.location.pathname.includes('/library') || window.location.pathname.endsWith('/prompts');
+  const isSyncPromptTitle = (title) => !!title && (title === SYNC_PROMPT_TITLE || title.includes('AI Studio Enhancer Sync'));
+  const extractPromptId = (href) => {
+    const match = String(href || '').match(/\/prompts\/([a-zA-Z0-9_-]+)/);
+    return match && match[1] !== 'new_chat' ? match[1] : null;
+  };
+  const parseRpcJson = (rawText) => JSON.parse(String(rawText || '').replace(/^\)\]\}'/, '').trim());
+  const findSearchInput = () =>
+    document.querySelector('div.input-container input') || document.querySelector('input[aria-label="Search"]');
 
   // Access the real window object across sandbox boundaries
   const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -38,6 +54,7 @@
   class AISDatabase {
     constructor() {
       this.db = null;
+      this.changeVersion = 0;
     }
 
     async init() {
@@ -67,32 +84,41 @@
       });
     }
 
-    async getAllPrompts() {
+    async _withTx(storeNames, mode, executor) {
       await this.init();
       return new Promise((resolve, reject) => {
-        const tx = this.db.transaction('prompts', 'readonly');
-        const store = tx.objectStore('prompts');
-        const req = store.getAll();
-        req.onsuccess = () => resolve(req.result || []);
-        req.onerror = () => reject(req.error);
+        const tx = this.db.transaction(storeNames, mode);
+        tx.onerror = () => reject(tx.error);
+        executor(tx, resolve, reject);
       });
     }
 
-    async getPrompt(id) {
-      await this.init();
+    async _req(request, fallback = undefined) {
       return new Promise((resolve, reject) => {
-        const tx = this.db.transaction('prompts', 'readonly');
-        const store = tx.objectStore('prompts');
-        const req = store.get(id);
-        req.onsuccess = () => resolve(req.result || null);
-        req.onerror = () => reject(req.error);
+        request.onsuccess = () => resolve(request.result ?? fallback);
+        request.onerror = () => reject(request.error);
+      });
+    }
+
+    async getAllPrompts() {
+      return this._withTx('prompts', 'readonly', (tx, resolve, reject) => {
+        this._req(tx.objectStore('prompts').getAll(), []).then(resolve, reject);
+      });
+    }
+
+    async getUserPrompts() {
+      const prompts = await this.getAllPrompts();
+      return prompts.filter((p) => p && p.title !== SYNC_PROMPT_TITLE);
+    }
+
+    async getPrompt(id) {
+      return this._withTx('prompts', 'readonly', (tx, resolve, reject) => {
+        this._req(tx.objectStore('prompts').get(id), null).then(resolve, reject);
       });
     }
 
     async savePrompt(promptData) {
-      await this.init();
-      return new Promise((resolve, reject) => {
-        const tx = this.db.transaction('prompts', 'readwrite');
+      return this._withTx('prompts', 'readwrite', (tx, resolve, reject) => {
         const store = tx.objectStore('prompts');
         const getReq = store.get(promptData.id);
         getReq.onsuccess = () => {
@@ -105,7 +131,10 @@
             promptData.indexedAt = existing.indexedAt;
           }
           const putReq = store.put(promptData);
-          putReq.onsuccess = () => resolve(promptData);
+          putReq.onsuccess = () => {
+            this.changeVersion++;
+            resolve(promptData);
+          };
           putReq.onerror = () => reject(putReq.error);
         };
         getReq.onerror = () => reject(getReq.error);
@@ -113,88 +142,138 @@
     }
 
     async updatePromptFolder(promptId, folderId) {
-      await this.init();
-      return new Promise((resolve, reject) => {
-        const tx = this.db.transaction('prompts', 'readwrite');
+      return this._withTx('prompts', 'readwrite', (tx, resolve, reject) => {
         const store = tx.objectStore('prompts');
         const getReq = store.get(promptId);
         getReq.onsuccess = () => {
-          const data = getReq.result;
-          if (data) {
-            data.folderId = folderId;
-            const putReq = store.put(data);
-            putReq.onsuccess = () => resolve(true);
-            putReq.onerror = () => reject(putReq.error);
-          } else {
-            store.put({
-              id: promptId,
-              folderId: folderId,
-              title: 'Загрузка...',
-              messages: [],
-              updatedAt: Date.now(),
-              indexedAt: 0,
-            });
+          const data = getReq.result || {
+            id: promptId,
+            title: 'Загрузка...',
+            messages: [],
+            updatedAt: Date.now(),
+            indexedAt: 0,
+          };
+          data.folderId = folderId;
+          const putReq = store.put(data);
+          putReq.onsuccess = () => {
+            this.changeVersion++;
             resolve(true);
-          }
+          };
+          putReq.onerror = () => reject(putReq.error);
         };
         getReq.onerror = () => reject(getReq.error);
       });
     }
 
     async getAllFolders() {
-      await this.init();
-      return new Promise((resolve, reject) => {
-        const tx = this.db.transaction('folders', 'readonly');
-        const store = tx.objectStore('folders');
-        const req = store.getAll();
-        req.onsuccess = () => resolve(req.result || []);
-        req.onerror = () => reject(req.error);
+      return this._withTx('folders', 'readonly', (tx, resolve, reject) => {
+        this._req(tx.objectStore('folders').getAll(), []).then(resolve, reject);
       });
     }
 
     async saveFolder(folder) {
-      await this.init();
-      return new Promise((resolve, reject) => {
-        const tx = this.db.transaction('folders', 'readwrite');
-        const store = tx.objectStore('folders');
-        const req = store.put(folder);
-        req.onsuccess = () => resolve(folder);
-        req.onerror = () => reject(req.error);
+      return this._withTx('folders', 'readwrite', (tx, resolve, reject) => {
+        this._req(tx.objectStore('folders').put(folder)).then(() => {
+          this.changeVersion++;
+          resolve(folder);
+        }, reject);
       });
     }
 
-    async deleteFolder(folderId) {
-      await this.init();
-      return new Promise((resolve, reject) => {
-        const tx = this.db.transaction(['folders', 'prompts'], 'readwrite');
+    async deleteFolders(folderIds) {
+      const ids = Array.from(new Set(folderIds || []));
+      if (ids.length === 0) return true;
+      const idSet = new Set(ids);
+      return this._withTx(['folders', 'prompts'], 'readwrite', (tx, resolve) => {
         const fStore = tx.objectStore('folders');
+        for (const id of ids) {
+          fStore.delete(id);
+        }
         const pStore = tx.objectStore('prompts');
-
-        fStore.delete(folderId);
-
         const pReq = pStore.getAll();
         pReq.onsuccess = () => {
           const prompts = pReq.result || [];
           for (const p of prompts) {
-            if (p.folderId === folderId) {
+            if (p.folderId && idSet.has(p.folderId)) {
               p.folderId = null;
               pStore.put(p);
             }
           }
+        };
+        tx.oncomplete = () => {
+          this.changeVersion++;
           resolve(true);
         };
-        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async deleteFolder(folderId) {
+      return this.deleteFolders([folderId]);
+    }
+
+    async applyStructureSnapshot(folders, promptFolders = null, promptMetas = null) {
+      return this._withTx(['folders', 'prompts'], 'readwrite', (tx, resolve) => {
+        const fStore = tx.objectStore('folders');
+        for (const f of folders || []) {
+          fStore.put({ ...f, parentId: f.parentId || null });
+        }
+
+        const hasFolderLinks = promptFolders && typeof promptFolders === 'object';
+        const hasMetas = Array.isArray(promptMetas) && promptMetas.length > 0;
+        if (hasFolderLinks || hasMetas) {
+          const pStore = tx.objectStore('prompts');
+          const pReq = pStore.getAll();
+          pReq.onsuccess = () => {
+            const promptMap = new Map((pReq.result || []).map((p) => [p.id, p]));
+            const dirty = new Set();
+
+            if (hasFolderLinks) {
+              for (const [pId, fId] of Object.entries(promptFolders)) {
+                const existing = promptMap.get(pId) || {
+                  id: pId,
+                  title: 'Загрузка...',
+                  messages: [],
+                  updatedAt: Date.now(),
+                  indexedAt: 0,
+                };
+                existing.folderId = fId;
+                promptMap.set(pId, existing);
+                dirty.add(pId);
+              }
+            }
+
+            if (hasMetas) {
+              for (const p of promptMetas) {
+                if (!p || !p.id || !p.folderId) continue;
+                const existing = promptMap.get(p.id);
+                if (existing && existing.folderId !== p.folderId) {
+                  existing.folderId = p.folderId;
+                  dirty.add(p.id);
+                }
+              }
+            }
+
+            for (const pId of dirty) {
+              pStore.put(promptMap.get(pId));
+            }
+          };
+        }
+
+        tx.oncomplete = () => {
+          this.changeVersion++;
+          resolve(true);
+        };
       });
     }
 
     async clearAllData() {
-      await this.init();
-      return new Promise((resolve, reject) => {
-        const tx = this.db.transaction(['prompts', 'folders'], 'readwrite');
+      return this._withTx(['prompts', 'folders'], 'readwrite', (tx, resolve) => {
         tx.objectStore('prompts').clear();
         tx.objectStore('folders').clear();
-        tx.oncomplete = () => resolve(true);
-        tx.onerror = () => reject(tx.error);
+        tx.oncomplete = () => {
+          this.changeVersion++;
+          resolve(true);
+        };
       });
     }
   }
@@ -233,7 +312,7 @@
     }
 
     learnHeaders(url, headersObj) {
-      if (!url.includes('alkalimakersuite-pa.clients6.google.com')) return;
+      if (!url.includes(RPC_HOST)) return;
 
       const KEEP_KEYS = [
         'authorization',
@@ -289,8 +368,7 @@
       }
 
       const text = await res.text();
-      const clean = text.replace(/^\)\]\}'/, '').trim();
-      return JSON.parse(clean);
+      return parseRpcJson(text);
     }
 
     async fetchRawPrompt(promptId) {
@@ -302,11 +380,12 @@
       return AISParser.parseConversation(data);
     }
 
-    async fetchPromptList() {
-      const data = await this.executeRpc('ListPrompts', []);
-      const items = AISParser.parsePromptList(data);
+    async upsertPromptListItems(items) {
       for (const item of items) {
-        if (item.title === SYNC_PROMPT_TITLE) continue;
+        if (isSyncPromptTitle(item.title)) {
+          driveSync.syncPromptId = item.id;
+          continue;
+        }
         this.knownPrompts.set(item.id, item);
         const existing = await db.getPrompt(item.id);
         if (existing) {
@@ -324,6 +403,12 @@
           });
         }
       }
+    }
+
+    async fetchPromptList() {
+      const data = await this.executeRpc('ListPrompts', []);
+      const items = AISParser.parsePromptList(data);
+      await this.upsertPromptListItems(items);
       return items;
     }
 
@@ -473,6 +558,26 @@
       return Array.isArray(turn) && turn.length > 16 && turn[16] === 1;
     }
 
+    static parseRpcMeta(item) {
+      if (!Array.isArray(item) || typeof item[0] !== 'string') return null;
+      const id = item[0].split('/').pop() || '';
+      if (!id) return null;
+
+      let title = 'Без названия';
+      let updatedAt = Date.now();
+      const meta = item[4];
+      if (Array.isArray(meta)) {
+        if (typeof meta[0] === 'string' && meta[0].trim()) {
+          title = meta[0].trim();
+        }
+        if (Array.isArray(meta[4]) && meta[4][0]) {
+          const ts = parseInt(meta[4][0][0], 10);
+          if (!isNaN(ts) && ts > 0) updatedAt = ts < 1e11 ? ts * 1000 : ts;
+        }
+      }
+      return { id, title, updatedAt };
+    }
+
     static parseConversation(json) {
       try {
         let root = json;
@@ -482,22 +587,9 @@
           root = json;
         }
 
-        if (!Array.isArray(root) || typeof root[0] !== 'string') return null;
-
-        const id = root[0].split('/').pop() || '';
-        let title = 'Без названия';
-        let updatedAt = Date.now();
-
-        const meta = root[4];
-        if (Array.isArray(meta)) {
-          if (typeof meta[0] === 'string' && meta[0].trim()) {
-            title = meta[0].trim();
-          }
-          if (Array.isArray(meta[4]) && meta[4][0]) {
-            const ts = parseInt(meta[4][0][0], 10);
-            if (!isNaN(ts) && ts > 0) updatedAt = ts < 1e11 ? ts * 1000 : ts;
-          }
-        }
+        const parsedMeta = AISParser.parseRpcMeta(root);
+        if (!parsedMeta) return null;
+        const { id, title, updatedAt } = parsedMeta;
 
         const historyArray = AISParser.findHistoryRecursive(root);
         const messages = [];
@@ -561,24 +653,8 @@
         if (!Array.isArray(rawList)) return items;
 
         for (const item of rawList) {
-          if (!Array.isArray(item) || typeof item[0] !== 'string') continue;
-          const id = item[0].split('/').pop();
-          if (!id) continue;
-
-          let title = 'Без названия';
-          let updatedAt = Date.now();
-
-          if (item[4] && Array.isArray(item[4])) {
-            if (typeof item[4][0] === 'string' && item[4][0].trim()) {
-              title = item[4][0].trim();
-            }
-            if (Array.isArray(item[4][4]) && item[4][4][0]) {
-              const ts = parseInt(item[4][4][0], 10);
-              if (!isNaN(ts) && ts > 0) updatedAt = ts < 1e11 ? ts * 1000 : ts;
-            }
-          }
-
-          items.push({ id, title, updatedAt });
+          const parsedMeta = AISParser.parseRpcMeta(item);
+          if (parsedMeta) items.push(parsedMeta);
         }
       } catch (e) {
         console.error('[AIS Enhancer] Error parsing prompt list:', e);
@@ -586,68 +662,61 @@
       return items;
     }
 
-    static findSyncPayload(node) {
-      if (!node) return null;
-      if (typeof node === 'string' && node.startsWith('AIS_SYNC_PAYLOAD::')) {
-        return node;
+    static unwrapPromptRoot(rawData) {
+      if (Array.isArray(rawData) && rawData.length === 1 && Array.isArray(rawData[0])) {
+        return rawData[0];
       }
-      if (Array.isArray(node)) {
-        for (const item of node) {
-          const res = AISParser.findSyncPayload(item);
+      return rawData;
+    }
+
+    static _walkSyncPayload(node, replaceWith = undefined) {
+      if (!Array.isArray(node)) return replaceWith !== undefined ? false : null;
+      for (let i = 0; i < node.length; i++) {
+        const val = node[i];
+        if (typeof val === 'string' && val.startsWith(SYNC_PAYLOAD_PREFIX)) {
+          if (replaceWith !== undefined) {
+            node[i] = replaceWith;
+            return true;
+          }
+          return val;
+        }
+        if (Array.isArray(val)) {
+          const res = AISParser._walkSyncPayload(val, replaceWith);
           if (res) return res;
         }
       }
-      return null;
+      return replaceWith !== undefined ? false : null;
+    }
+
+    static extractSyncPayloadData(rawData) {
+      const root = AISParser.unwrapPromptRoot(rawData);
+      const turnText = AISParser._walkSyncPayload(root);
+      if (!turnText) {
+        return null;
+      }
+      const jsonStr = decodeURIComponent(turnText.slice(SYNC_PAYLOAD_PREFIX.length));
+      return JSON.parse(jsonStr);
     }
 
     static findAndReplaceSyncPayload(node, newText) {
-      if (!node) return false;
-      // 1. Try to find and replace existing AIS_SYNC_PAYLOAD
-      function replaceExisting(n) {
-        if (!n || !Array.isArray(n)) return false;
-        for (let i = 0; i < n.length; i++) {
-          if (typeof n[i] === 'string' && n[i].startsWith('AIS_SYNC_PAYLOAD::')) {
-            n[i] = newText;
-            return true;
-          }
-          if (Array.isArray(n[i]) && replaceExisting(n[i])) return true;
-        }
-        return false;
-      }
-      if (replaceExisting(node)) return true;
+      if (!node || typeof newText !== 'string') return false;
+      // 1. Try to find and replace existing AIS_SYNC_PAYLOAD anywhere in the tree
+      if (AISParser._walkSyncPayload(node, newText)) return true;
 
-      // 2. If not found, find first turn in history and inject
-      const history = AISParser.findHistoryRecursive(node);
-      if (history && Array.isArray(history) && history.length > 0) {
-        for (const turn of history) {
-          if (Array.isArray(turn)) {
-            for (let i = 0; i < turn.length; i++) {
-              if (Array.isArray(turn[i])) {
-                for (let j = 0; j < turn[i].length; j++) {
-                  if (typeof turn[i][j] === 'string' && !['user', 'model', 'function'].includes(turn[i][j])) {
-                    turn[i][j] = newText;
-                    return true;
-                  }
-                }
-              }
-            }
-          }
+      // 2. Write strictly into chunk[0] (the text field) of the first user chunk (or first chunk with string text).
+      // Never scan nested arrays inside chunks: chunk[32] is google.protobuf.Timestamp create_time ([seconds, nanos]).
+      const chunks = AISParser.findHistoryRecursive(node);
+      if (Array.isArray(chunks) && chunks.length > 0) {
+        const targetChunk =
+          chunks.find((c) => Array.isArray(c) && c.includes('user') && typeof c[0] === 'string') ||
+          chunks.find((c) => Array.isArray(c) && typeof c[0] === 'string');
+        if (targetChunk) {
+          targetChunk[0] = newText;
+          return true;
         }
       }
 
-      // 3. Fallback: search for any candidate text string in node
-      function replaceAnyCandidate(n) {
-        if (!n || !Array.isArray(n)) return false;
-        for (let i = 0; i < n.length; i++) {
-          if (typeof n[i] === 'string' && n[i].length > 10 && !n[i].startsWith('http') && !n[i].startsWith('prompts/') && !n[i].startsWith('models/')) {
-            n[i] = newText;
-            return true;
-          }
-          if (Array.isArray(n[i]) && replaceAnyCandidate(n[i])) return true;
-        }
-        return false;
-      }
-      return replaceAnyCandidate(node);
+      return false;
     }
   }
 
@@ -660,10 +729,8 @@
       this.syncPromptId = null;
       this.autoSyncTimer = null;
       this.isSyncing = false;
-      this.activePushPromise = null;
-      this.activePullPromise = null;
+      this.activeSyncPromise = null;
       this.lastSyncStatus = 'idle'; // 'idle' | 'syncing' | 'saved' | 'error'
-      this.lastSyncMessage = '';
     }
 
     async findSyncPromptId() {
@@ -675,25 +742,25 @@
         return cachedId;
       }
 
-      // 1. Check known prompts in memory
-      for (const [id, p] of apiClient.knownPrompts.entries()) {
-        if (p.title && (p.title === SYNC_PROMPT_TITLE || p.title.includes('AI Studio Enhancer Sync'))) {
-          this.syncPromptId = id;
-          GM_setValue('ais_sync_prompt_id', id);
-          return id;
-        }
-      }
-
-      // 2. Fetch list from API
-      try {
-        const list = await apiClient.fetchPromptList();
-        for (const item of list) {
-          if (item.title && (item.title === SYNC_PROMPT_TITLE || item.title.includes('AI Studio Enhancer Sync'))) {
+      const matchSyncId = (items) => {
+        for (const item of items) {
+          if (item && isSyncPromptTitle(item.title)) {
             this.syncPromptId = item.id;
             GM_setValue('ais_sync_prompt_id', item.id);
             return item.id;
           }
         }
+        return null;
+      };
+
+      // 1. Check known prompts in memory
+      const fromMemory = matchSyncId(apiClient.knownPrompts.values());
+      if (fromMemory) return fromMemory;
+
+      // 2. Fetch list from API
+      try {
+        const list = await apiClient.fetchPromptList();
+        return matchSyncId(list);
       } catch (e) {
         console.warn('[AIS Enhancer] Error finding sync prompt:', e);
       }
@@ -704,48 +771,38 @@
     async createSyncPrompt(payloadString) {
       console.log('[AIS Enhancer] Creating new sync prompt on Google Drive...');
 
+      const fetchFirstSample = async (ids) => {
+        for (const id of ids) {
+          if (!id || id === 'new_chat') continue;
+          try {
+            const raw = await apiClient.fetchRawPrompt(id);
+            if (Array.isArray(raw)) return raw;
+          } catch (e) {}
+        }
+        return null;
+      };
+
       // Find any existing prompt to clone its envelope structure
-      let samplePrompt = null;
-      for (const [id] of apiClient.knownPrompts.entries()) {
-        if (!id || id === 'new_chat') continue;
-        try {
-          samplePrompt = await apiClient.fetchRawPrompt(id);
-          if (samplePrompt && Array.isArray(samplePrompt)) break;
-        } catch (e) {}
+      let samplePrompt = await fetchFirstSample(apiClient.knownPrompts.keys());
+      if (!samplePrompt) {
+        const allStored = await db.getAllPrompts();
+        samplePrompt = await fetchFirstSample(
+          allStored.filter((p) => p.title !== SYNC_PROMPT_TITLE).map((p) => p.id)
+        );
       }
 
       if (!samplePrompt) {
-        const allStored = await db.getAllPrompts();
-        for (const p of allStored) {
-          if (p.id && p.id !== 'new_chat' && p.title !== SYNC_PROMPT_TITLE) {
-            try {
-              samplePrompt = await apiClient.fetchRawPrompt(p.id);
-              if (samplePrompt && Array.isArray(samplePrompt)) break;
-            } catch (e) {}
-          }
-        }
+        throw new Error('Для создания файла синхронизации нужен хотя бы один сохранённый текстовый диалог в библиотеке.');
       }
 
-      let root;
-      if (samplePrompt) {
-        root = JSON.parse(JSON.stringify(samplePrompt));
-        if (Array.isArray(root) && root.length === 1 && Array.isArray(root[0])) {
-          root = root[0];
-        }
-        root[0] = null; // Unset ID for CreatePrompt
-        if (Array.isArray(root[4])) {
-          root[4][0] = SYNC_PROMPT_TITLE;
-        }
-        AISParser.findAndReplaceSyncPayload(root, payloadString);
-      } else {
-        root = [
-          null,
-          null,
-          null,
-          [1, null, "models/gemini-2.5-flash"],
-          [SYNC_PROMPT_TITLE]
-        ];
-        AISParser.findAndReplaceSyncPayload(root, payloadString);
+      const root = JSON.parse(JSON.stringify(AISParser.unwrapPromptRoot(samplePrompt)));
+      root[0] = null; // Unset ID for CreatePrompt
+      if (Array.isArray(root[4])) {
+        root[4][0] = SYNC_PROMPT_TITLE;
+      }
+      const injected = AISParser.findAndReplaceSyncPayload(root, payloadString);
+      if (!injected) {
+        throw new Error('Не удалось найти текстовое поле chunk[0] в шаблоне диалога для создания файла синхронизации.');
       }
 
       const res = await apiClient.executeRpc('CreatePrompt', [root]);
@@ -770,31 +827,31 @@
     async updateSyncPrompt(promptId, payloadString) {
       console.log('[AIS Enhancer] Updating sync prompt on Google Drive, ID:', promptId);
       const rawData = await apiClient.fetchRawPrompt(promptId);
-      let root = rawData;
-      if (Array.isArray(root) && root.length === 1 && Array.isArray(root[0])) {
-        root = root[0];
-      }
+      const root = AISParser.unwrapPromptRoot(rawData);
 
       if (Array.isArray(root[4])) {
         root[4][0] = SYNC_PROMPT_TITLE;
       }
 
-      AISParser.findAndReplaceSyncPayload(root, payloadString);
+      const injected = AISParser.findAndReplaceSyncPayload(root, payloadString);
+      if (!injected) {
+        throw new Error('Не удалось найти текстовое поле chunk[0] в файле синхронизации (структура не распознана).');
+      }
 
       await apiClient.executeRpc('UpdatePrompt', [root]);
     }
 
     // High-Level: Push local database to Google Drive
     async pushToDrive(onStatus = null, isManual = false) {
-      if (this.isSyncing && this.activePushPromise) {
+      if (this.activeSyncPromise) {
         if (onStatus) onStatus('Ожидание завершения текущей синхронизации...');
-        return await this.activePushPromise;
+        return await this.activeSyncPromise;
       }
       this.isSyncing = true;
       this.lastSyncStatus = 'syncing';
       uiManager.updateCloudStatus('☁️ Сохранение в Google Диск...', 'syncing');
 
-      this.activePushPromise = (async () => {
+      this.activeSyncPromise = (async () => {
         try {
           if (onStatus) onStatus('Сбор локальных данных (папки, привязка диалогов)...');
           if (uiManager.syncPromptsFromDom) {
@@ -839,7 +896,7 @@
           };
 
           const jsonStr = JSON.stringify(payload);
-          const encodedData = 'AIS_SYNC_PAYLOAD::' + encodeURIComponent(jsonStr);
+          const encodedData = SYNC_PAYLOAD_PREFIX + encodeURIComponent(jsonStr);
 
           if (onStatus) onStatus('Поиск файла синхронизации на Google Диске...');
           let syncId = await this.findSyncPromptId();
@@ -854,7 +911,6 @@
 
           GM_setValue('ais_last_sync_timestamp', payload.syncTimestamp);
           this.lastSyncStatus = 'saved';
-          this.lastSyncMessage = `Синхронизировано: ${new Date().toLocaleTimeString()}`;
           uiManager.updateCloudStatus('Все изменения сохранены в облаке', 'saved');
 
           return {
@@ -865,7 +921,6 @@
           };
         } catch (err) {
           this.lastSyncStatus = 'error';
-          this.lastSyncMessage = err.message;
           const msg = err.message || '';
           if (msg.includes('401') || msg.includes('авторизация') || msg.includes('сессионные заголовки') || msg.includes('CREDENTIALS_MISSING')) {
             uiManager.updateCloudStatus('Откройте любой диалог для инициализации синхронизации', 'idle');
@@ -878,23 +933,24 @@
           }
         } finally {
           this.isSyncing = false;
-          this.activePushPromise = null;
+          this.activeSyncPromise = null;
         }
       })();
 
-      return await this.activePushPromise;
+      return await this.activeSyncPromise;
     }
 
     // High-Level: Pull data from Google Drive
     async pullFromDrive(onStatus) {
-      if (this.isSyncing && this.activePullPromise) {
-        if (onStatus) onStatus('Ожидание завершения текущей загрузки...');
-        return await this.activePullPromise;
+      if (this.activeSyncPromise) {
+        if (onStatus) onStatus('Ожидание завершения текущей синхронизации...');
+        return await this.activeSyncPromise;
       }
       this.isSyncing = true;
-      uiManager.updateCloudStatus('☁️ Загрузка из Google Диска...');
+      this.lastSyncStatus = 'syncing';
+      uiManager.updateCloudStatus('☁️ Загрузка из Google Диска...', 'syncing');
 
-      this.activePullPromise = (async () => {
+      this.activeSyncPromise = (async () => {
         try {
           if (onStatus) onStatus('Поиск файла синхронизации на Google Диске...');
           const syncId = await this.findSyncPromptId();
@@ -904,52 +960,26 @@
 
           if (onStatus) onStatus('Скачивание данных с Google Диска...');
           const rawData = await apiClient.fetchRawPrompt(syncId);
-          let root = rawData;
-          if (Array.isArray(root) && root.length === 1 && Array.isArray(root[0])) {
-            root = root[0];
-          }
-
-          const turnText = AISParser.findSyncPayload(root) || AISParser.extractTextFromTurn(root[2]?.[0] || []);
-          if (!turnText || !turnText.startsWith('AIS_SYNC_PAYLOAD::')) {
+          const data = AISParser.extractSyncPayloadData(rawData);
+          if (!data) {
             throw new Error('Файл на Google Диске не содержит корректных данных синхронизации.');
           }
-
-          const jsonStr = decodeURIComponent(turnText.replace('AIS_SYNC_PAYLOAD::', ''));
-          const data = JSON.parse(jsonStr);
 
           if (data.app !== 'AIStudioEnhancedSync' || !data.folders) {
             throw new Error('Некорректная структура файла синхронизации Google Диска.');
           }
 
-          if (onStatus) onStatus('Импорт папок...');
-          for (const f of data.folders) {
-            await db.saveFolder({
-              ...f,
-              parentId: f.parentId || null,
-            });
-          }
-
-          if (onStatus) onStatus('Привязка диалогов к папкам...');
-          if (data.promptFolders) {
-            for (const [pId, fId] of Object.entries(data.promptFolders)) {
-              await db.updatePromptFolder(pId, fId);
-            }
-          }
+          if (onStatus) onStatus('Импорт папок и привязок диалогов...');
+          await db.applyStructureSnapshot(data.folders, data.promptFolders, data.prompts);
 
           if (Array.isArray(data.prompts)) {
             for (const p of data.prompts) {
-              const existing = await db.getPrompt(p.id);
-              if (existing) {
-                if (p.folderId) existing.folderId = p.folderId;
-                await db.savePrompt(existing);
-              }
               apiClient.knownPrompts.set(p.id, { id: p.id, title: p.title, updatedAt: p.updatedAt });
             }
           }
 
           GM_setValue('ais_last_sync_timestamp', data.syncTimestamp || Date.now());
           this.lastSyncStatus = 'saved';
-          this.lastSyncMessage = `Синхронизировано: ${new Date().toLocaleTimeString()}`;
           uiManager.updateCloudStatus('☁️ Все изменения сохранены в облаке', 'saved');
           uiManager.refreshDialogHeader();
           uiManager.refreshFolderCounts();
@@ -961,16 +991,15 @@
           };
         } catch (err) {
           this.lastSyncStatus = 'error';
-          this.lastSyncMessage = err.message;
           uiManager.updateCloudStatus('☁️ Ошибка синхронизации', 'error');
           throw err;
         } finally {
           this.isSyncing = false;
-          this.activePullPromise = null;
+          this.activeSyncPromise = null;
         }
       })();
 
-      return await this.activePullPromise;
+      return await this.activeSyncPromise;
     }
 
     // Schedule debounced auto-sync (Google Sheets mode)
@@ -999,60 +1028,113 @@
   // =========================================================================
 
   function setupNetworkInterception() {
+    const warnedTags = new Set();
+    function warnOnce(tag, err) {
+      if (warnedTags.has(tag)) return;
+      warnedTags.add(tag);
+      console.warn(`[AIS Enhancer] ${tag}:`, err);
+    }
+
     function safeExport(fn, target) {
       if (typeof exportFunction === 'function') {
         try {
-          return exportFunction(fn, target);
+          return exportFunction(fn, target, { allowCrossOriginArguments: true });
         } catch (e) {
+          warnOnce('exportFunction', e);
           return fn;
         }
       }
       return fn;
     }
 
+    function normalizeHeaders(headers) {
+      const normalized = {};
+      if (!headers) return normalized;
+      try {
+        const isHeaders =
+          (typeof Headers !== 'undefined' && headers instanceof Headers) ||
+          (win.Headers && headers instanceof win.Headers) ||
+          typeof headers.forEach === 'function';
+        if (isHeaders) {
+          headers.forEach((v, k) => {
+            if (k && v) normalized[k] = v;
+          });
+        } else if (Array.isArray(headers) || (win.Array && win.Array.isArray(headers))) {
+          for (let i = 0; i < headers.length; i++) {
+            const pair = headers[i];
+            if (pair && pair.length >= 2) normalized[pair[0]] = pair[1];
+          }
+        } else if (typeof headers === 'object') {
+          Object.assign(normalized, headers);
+        }
+      } catch (e) {
+        warnOnce('normalizeHeaders', e);
+      }
+      return normalized;
+    }
+
+    const xhrMeta = new WeakMap();
+
     try {
       if (win.fetch) {
         const originalFetch = win.fetch;
-        const myFetch = async function (...args) {
-          const [resource, config] = args;
-          const url = typeof resource === 'string' ? resource : resource?.url || '';
+        // Keep non-async, avoid raw `arguments`, and export callbacks for Firefox Xray Vision
+        const myFetch = function (...args) {
+          const resource = args[0];
+          const config = args[1];
+          let url = '';
+          let isRpc = false;
 
-          if (url.includes('alkalimakersuite-pa.clients6.google.com')) {
-            const headers = config?.headers || {};
-            const normalizedHeaders = {};
-            if (headers instanceof Headers) {
-              headers.forEach((v, k) => { normalizedHeaders[k] = v; });
-            } else if (Array.isArray(headers)) {
-              headers.forEach(([k, v]) => { normalizedHeaders[k] = v; });
-            } else if (typeof headers === 'object') {
-              Object.assign(normalizedHeaders, headers);
-            }
-            apiClient.learnHeaders(url, normalizedHeaders);
+          try {
+            url = typeof resource === 'string'
+              ? resource
+              : (resource && typeof resource === 'object' ? String(resource.url || '') : '');
+            isRpc = url.includes(RPC_HOST);
 
-            if (config?.body && typeof config.body === 'string' && (url.includes('CreatePrompt') || url.includes('UpdatePrompt'))) {
-              try {
-                localStorage.setItem('AIS_LAST_RPC_BODY', config.body);
-              } catch (e) {}
-            }
+            if (isRpc) {
+              const rawHeaders = config?.headers || (resource && typeof resource === 'object' ? resource.headers : null);
+              apiClient.learnHeaders(url, normalizeHeaders(rawHeaders));
 
-            // If sync was waiting for session auth, trigger it now
-            if (driveSync && driveSync.lastSyncStatus === 'idle') {
-              driveSync.triggerAutoSync();
+              // If sync was waiting for session auth, trigger it now
+              if (driveSync && driveSync.lastSyncStatus === 'idle') {
+                driveSync.triggerAutoSync();
+              }
             }
+          } catch (e) {
+            warnOnce('fetch-pre', e);
           }
 
-          const response = await originalFetch.apply(this, args);
+          const fetchPromise =
+            args.length === 0 ? originalFetch.call(win) :
+            args.length === 1 ? originalFetch.call(win, args[0]) :
+            originalFetch.call(win, args[0], args[1]);
 
-          if (url.includes('alkalimakersuite-pa.clients6.google.com')) {
+          if (isRpc && fetchPromise && typeof fetchPromise.then === 'function') {
             try {
-              const clone = response.clone();
-              clone.text().then((text) => {
-                handleApiResponse(url, text);
-              }).catch(() => {});
-            } catch (e) {}
+              const onResponse = safeExport(function (response) {
+                try {
+                  const clone = response.clone();
+                  const textPromise = clone.text();
+                  if (textPromise && typeof textPromise.then === 'function') {
+                    textPromise.then(
+                      safeExport(function (text) {
+                        handleApiResponse(url, text);
+                      }, win),
+                      safeExport(function () {}, win)
+                    );
+                  }
+                } catch (e) {
+                  warnOnce('fetch-clone', e);
+                }
+              }, win);
+              const onReject = safeExport(function () {}, win);
+              fetchPromise.then(onResponse, onReject);
+            } catch (e) {
+              warnOnce('fetch-observe', e);
+            }
           }
 
-          return response;
+          return fetchPromise;
         };
         win.fetch = safeExport(myFetch, win);
       }
@@ -1066,38 +1148,63 @@
         const originalSetRequestHeader = win.XMLHttpRequest.prototype.setRequestHeader;
         const originalSend = win.XMLHttpRequest.prototype.send;
 
-        const myOpen = function (method, url, ...rest) {
-          this._ais_url = typeof url === 'string' ? url : '';
-          this._ais_headers = {};
-          return originalOpen.apply(this, [method, url, ...rest]);
+        const myOpen = function (...args) {
+          try {
+            const url = args[1];
+            xhrMeta.set(this, {
+              url: typeof url === 'string' ? url : String(url || ''),
+              headers: {},
+            });
+          } catch (e) {
+            warnOnce('xhr-open', e);
+          }
+          if (args.length <= 2) return originalOpen.call(this, args[0], args[1]);
+          if (args.length === 3) return originalOpen.call(this, args[0], args[1], args[2]);
+          if (args.length === 4) return originalOpen.call(this, args[0], args[1], args[2], args[3]);
+          return originalOpen.call(this, args[0], args[1], args[2], args[3], args[4]);
         };
 
         const mySetHeader = function (header, value) {
-          if (this._ais_headers) {
-            this._ais_headers[header] = value;
-          }
-          return originalSetRequestHeader.apply(this, [header, value]);
-        };
-
-        const mySend = function (body) {
-          if (this._ais_url && this._ais_url.includes('alkalimakersuite-pa.clients6.google.com')) {
-            if (this._ais_headers) {
-              apiClient.learnHeaders(this._ais_url, this._ais_headers);
+          try {
+            const meta = xhrMeta.get(this);
+            if (meta && meta.headers) {
+              meta.headers[header] = value;
             }
-            this.addEventListener('load', () => {
-              try {
-                if (this.responseText) {
-                  handleApiResponse(this._ais_url, this.responseText);
-                }
-              } catch (e) {}
-            });
+          } catch (e) {
+            warnOnce('xhr-header', e);
           }
-          return originalSend.apply(this, [body]);
+          return originalSetRequestHeader.call(this, header, value);
         };
 
-        win.XMLHttpRequest.prototype.open = safeExport(myOpen, win.XMLHttpRequest.prototype);
-        win.XMLHttpRequest.prototype.setRequestHeader = safeExport(mySetHeader, win.XMLHttpRequest.prototype);
-        win.XMLHttpRequest.prototype.send = safeExport(mySend, win.XMLHttpRequest.prototype);
+        const mySend = function (...args) {
+          try {
+            const meta = xhrMeta.get(this);
+            if (meta && meta.url && meta.url.includes(RPC_HOST)) {
+              if (meta.headers) {
+                apiClient.learnHeaders(meta.url, meta.headers);
+              }
+              const reqUrl = meta.url;
+              const xhr = this;
+              const onLoad = safeExport(function () {
+                try {
+                  if (xhr.responseText) {
+                    handleApiResponse(reqUrl, xhr.responseText);
+                  }
+                } catch (e) {
+                  warnOnce('xhr-load', e);
+                }
+              }, win);
+              this.addEventListener('load', onLoad);
+            }
+          } catch (e) {
+            warnOnce('xhr-send', e);
+          }
+          return args.length === 0 ? originalSend.call(this) : originalSend.call(this, args[0]);
+        };
+
+        win.XMLHttpRequest.prototype.open = safeExport(myOpen, win);
+        win.XMLHttpRequest.prototype.setRequestHeader = safeExport(mySetHeader, win);
+        win.XMLHttpRequest.prototype.send = safeExport(mySend, win);
       }
     } catch (err) {
       console.warn('[AIS Enhancer] XHR interception setup warning:', err);
@@ -1106,39 +1213,17 @@
 
   async function handleApiResponse(url, rawText) {
     try {
-      const cleanText = rawText.replace(/^\)\]\}'/, '').trim();
-      const json = JSON.parse(cleanText);
+      const json = parseRpcJson(rawText);
 
       if (url.includes('ListPrompts')) {
         const prompts = AISParser.parsePromptList(json);
-        for (const p of prompts) {
-          if (p.title === SYNC_PROMPT_TITLE) {
-            driveSync.syncPromptId = p.id;
-            continue; // Do not add sync prompt to user's chat list
-          }
-          apiClient.knownPrompts.set(p.id, p);
-          const existing = await db.getPrompt(p.id);
-          if (existing) {
-            existing.title = p.title;
-            existing.updatedAt = p.updatedAt;
-            await db.savePrompt(existing);
-          } else {
-            await db.savePrompt({
-              id: p.id,
-              title: p.title,
-              folderId: null,
-              updatedAt: p.updatedAt,
-              messages: [],
-              indexedAt: 0,
-            });
-          }
-        }
+        await apiClient.upsertPromptListItems(prompts);
         uiManager.refreshDialogHeader();
         uiManager.refreshFolderCounts();
       } else if (url.includes('ResolveDriveResource') || url.includes('UpdatePrompt') || url.includes('CreatePrompt')) {
         const parsed = AISParser.parseConversation(json);
         if (parsed && parsed.id) {
-          if (parsed.title === SYNC_PROMPT_TITLE) {
+          if (isSyncPromptTitle(parsed.title)) {
             driveSync.syncPromptId = parsed.id;
             return;
           }
@@ -1188,19 +1273,21 @@
       if (end < text.length) snippet = snippet + '...';
 
       const regex = new RegExp(`(${AISSearchEngine.escapeRegExp(query)})`, 'gi');
-      return snippet.replace(regex, '<mark class="ais-highlight">$1</mark>');
-    }
-
-    static async searchIndexed(query, options = {}) {
-      return AISSearchEngine.search(query, options);
+      return snippet
+        .split(regex)
+        .map((part, idx) =>
+          idx % 2 === 1
+            ? `<mark class="ais-highlight">${AISFolderManager.escapeHtml(part)}</mark>`
+            : AISFolderManager.escapeHtml(part)
+        )
+        .join('');
     }
 
     static async search(query, options = {}) {
       const searchUser = options.searchUser !== undefined ? options.searchUser : true;
       const searchModel = options.searchModel !== undefined ? options.searchModel : true;
-      const searchThought = options.searchThinking !== undefined ? options.searchThinking : (options.searchThought !== undefined ? options.searchThought : true);
+      const searchThought = options.searchThought !== undefined ? options.searchThought : true;
       const searchTitle = options.searchTitle !== undefined ? options.searchTitle : true;
-      const folderId = options.folderId || null;
 
       const trimmed = query.trim().toLowerCase();
       if (!trimmed) return [];
@@ -1210,7 +1297,6 @@
 
       for (const prompt of allPrompts) {
         if (prompt.title === SYNC_PROMPT_TITLE) continue;
-        if (folderId && prompt.folderId !== folderId) continue;
 
         const matches = [];
         let hasTitleMatch = false;
@@ -1292,29 +1378,44 @@
   // =========================================================================
 
   class AISFolderManager {
-    static async createFolder(name, color = '#1a73e8', parentId = null) {
-      const id = 'folder_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-      const folder = {
-        id,
+    static _makeFolder(name, color = DEFAULT_FOLDER_COLOR, parentId = null, ts = Date.now()) {
+      return {
+        id: 'folder_' + ts + '_' + Math.random().toString(36).substring(2, 7),
         name: name.trim() || 'Новая папка',
         color,
         parentId: parentId || null,
-        createdAt: Date.now(),
-        order: Date.now(),
+        createdAt: ts,
+        order: ts,
       };
+    }
+
+    static async _updateFolder(folderId, mutator) {
+      const folders = await db.getAllFolders();
+      const target = folders.find((f) => f.id === folderId);
+      if (target) {
+        mutator(target);
+        await db.saveFolder(target);
+        driveSync.triggerAutoSync();
+      }
+    }
+
+    static async createFolder(name, color = DEFAULT_FOLDER_COLOR, parentId = null) {
+      const folder = this._makeFolder(name, color, parentId);
       await db.saveFolder(folder);
       driveSync.triggerAutoSync();
       return folder;
     }
 
     static async renameFolder(folderId, newName) {
-      const folders = await db.getAllFolders();
-      const target = folders.find((f) => f.id === folderId);
-      if (target) {
+      await this._updateFolder(folderId, (target) => {
         target.name = newName.trim();
-        await db.saveFolder(target);
-        driveSync.triggerAutoSync();
-      }
+      });
+    }
+
+    static async setFolderColor(folderId, color) {
+      await this._updateFolder(folderId, (target) => {
+        target.color = color.trim();
+      });
     }
 
     static getDescendantFolderIds(folderId, folders) {
@@ -1334,11 +1435,7 @@
     static async deleteFolder(folderId) {
       const folders = await db.getAllFolders();
       const descendantIds = this.getDescendantFolderIds(folderId, folders);
-      const allToDelete = [folderId, ...Array.from(descendantIds)];
-
-      for (const id of allToDelete) {
-        await db.deleteFolder(id);
-      }
+      await db.deleteFolders([folderId, ...Array.from(descendantIds)]);
       driveSync.triggerAutoSync();
     }
 
@@ -1449,15 +1546,11 @@
         promptFolders,
       };
 
-      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `aistudio_folders_backup_${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      this.downloadTextFile(
+        `aistudio_folders_backup_${new Date().toISOString().slice(0, 10)}.json`,
+        JSON.stringify(backup, null, 2),
+        'application/json'
+      );
     }
 
     static async importStructure(jsonFile) {
@@ -1468,17 +1561,7 @@
             const data = JSON.parse(e.target.result);
             if (!data.folders) throw new Error('Некорректный формат файла резервной копии');
 
-            for (const f of data.folders) {
-              await db.saveFolder({
-                ...f,
-                parentId: f.parentId || null,
-              });
-            }
-            if (data.promptFolders) {
-              for (const [pId, fId] of Object.entries(data.promptFolders)) {
-                await db.updatePromptFolder(pId, fId);
-              }
-            }
+            await db.applyStructureSnapshot(data.folders, data.promptFolders);
             driveSync.triggerAutoSync();
             resolve(true);
           } catch (err) {
@@ -1488,6 +1571,427 @@
         reader.onerror = () => reject(reader.error);
         reader.readAsText(jsonFile);
       });
+    }
+
+    static escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    static getMergedPrompts(dbPrompts) {
+      const map = new Map();
+      for (const p of dbPrompts || []) {
+        if (!p || !p.id || p.title === SYNC_PROMPT_TITLE) continue;
+        map.set(p.id, p);
+      }
+      for (const [id, kp] of apiClient.knownPrompts.entries()) {
+        if (!id || !kp || kp.title === SYNC_PROMPT_TITLE) continue;
+        if (!map.has(id)) {
+          map.set(id, { id, title: kp.title, folderId: null, updatedAt: kp.updatedAt || Date.now(), messages: [], indexedAt: 0 });
+        }
+      }
+      return Array.from(map.values());
+    }
+
+    static getUnsortedPrompts(folders, prompts) {
+      const folderIds = new Set((folders || []).map((f) => f.id));
+      return (prompts || []).filter((p) => p && p.title !== SYNC_PROMPT_TITLE && (!p.folderId || !folderIds.has(p.folderId)));
+    }
+
+    static async buildCatalogPrompt({ includeSnippets = true, allowNewFolders = true, snippetLen = 180 } = {}) {
+      const folders = await db.getAllFolders();
+      const prompts = this.getMergedPrompts(await db.getAllPrompts());
+      const unsorted = this.getUnsortedPrompts(folders, prompts);
+
+      const treeRoots = this.buildFolderTree(folders, prompts);
+      const flatFolders = [];
+      const walk = (node, prefix = '') => {
+        const path = prefix ? `${prefix} / ${node.name}` : node.name;
+        flatFolders.push({
+          id: node.id,
+          name: node.name,
+          parentId: node.parentId || null,
+          path,
+          count: node.totalCount || 0,
+        });
+        for (const child of node.children || []) walk(child, path);
+      };
+      for (const root of treeRoots) walk(root, '');
+
+      const items = unsorted.map((p) => {
+        const entry = {
+          id: p.id,
+          title: (p.title || 'Без названия').trim(),
+        };
+        if (includeSnippets && Array.isArray(p.messages) && p.messages.length > 0) {
+          const firstUser = p.messages.find((m) => m && m.role === 'user' && m.text) || p.messages.find((m) => m && m.text);
+          if (firstUser && firstUser.text) {
+            const clean = String(firstUser.text).replace(/\s+/g, ' ').trim();
+            if (clean) {
+              entry.preview = clean.length > snippetLen ? clean.slice(0, snippetLen) + '...' : clean;
+            }
+          }
+        }
+        return entry;
+      });
+
+      const newFoldersRule = allowNewFolders
+        ? 'Если подходящей папки нет, можно предложить новую в массиве "newFolders" (указав уникальный "tempId", например "new_1", понятное "name" и "parentId" — существующий id, ранее объявленный tempId или null для корня). Не дублируй существующие папки.'
+        : 'НЕ создавай новые папки — массив "newFolders" ОБЯЗАТЕЛЬНО должен быть пустым []. Если ни одна существующая папка не подходит, ставь "folderId": null.';
+
+      const promptText = [
+        'Ты — ассистент по каталогизации диалогов Google AI Studio.',
+        'Распредели ВСЕ перечисленные ниже неотсортированные диалоги по существующей структуре папок.',
+        '',
+        'ПРАВИЛА ОТВЕТА:',
+        '1. Верни ТОЛЬКО валидный JSON (без пояснений до или после JSON).',
+        '2. Используй ТОЛЬКО точные id существующих папок из списка ниже. Не придумывай несуществующие id.',
+        `3. ${newFoldersRule}`,
+        '4. Не переименовывай и не удаляй существующие папки.',
+        '5. Каждый promptId из списка неотсортированных диалогов должен встретиться в "assignments" ровно один раз. Если определить тему невозможно, укажи "folderId": null.',
+        '',
+        'ФОРМАТ ВЫХОДНОГО JSON:',
+        '{',
+        '  "version": 1,',
+        '  "newFolders": [',
+        '    { "tempId": "new_1", "name": "Название новой папки", "parentId": "существующий_id_или_tempId_или_null" }',
+        '  ],',
+        '  "assignments": [',
+        '    { "promptId": "id_диалога", "folderId": "существующий_id_или_tempId_или_null" }',
+        '  ]',
+        '}',
+        '',
+        `СУЩЕСТВУЮЩАЯ СТРУКТУРА ПАПОК (${flatFolders.length}):`,
+        JSON.stringify(flatFolders, null, 2),
+        '',
+        `НЕОТСОРТИРОВАННЫЕ ДИАЛОГИ (${items.length}):`,
+        JSON.stringify(items, null, 2),
+      ].join('\n');
+
+      return {
+        promptText,
+        folderCount: flatFolders.length,
+        unsortedCount: items.length,
+        charCount: promptText.length,
+      };
+    }
+
+    static extractJsonPayload(rawText) {
+      const cleaned = String(rawText || '').replace(/^\uFEFF/, '').trim();
+      if (!cleaned) {
+        throw new Error('Ответ пуст. Вставьте текст ответа нейросети или выберите файл (.json / .txt).');
+      }
+
+      try {
+        return JSON.parse(cleaned);
+      } catch (e) {}
+
+      const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+      if (fenceMatch && fenceMatch[1]) {
+        try {
+          return JSON.parse(fenceMatch[1].trim());
+        } catch (e) {}
+      }
+
+      const firstBrace = cleaned.indexOf('{');
+      const lastBrace = cleaned.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        try {
+          return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+        } catch (e) {}
+      }
+
+      throw new Error('Не удалось разобрать JSON из ответа. Убедитесь, что нейросеть вернула валидный объект JSON.');
+    }
+
+    static parseCatalogResponse(rawText, folders, prompts, { onlyUnsorted = true } = {}) {
+      const data = this.extractJsonPayload(rawText);
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('Ожидается JSON-объект с полем "assignments".');
+      }
+      if (!Array.isArray(data.assignments)) {
+        throw new Error('В JSON отсутствует обязательный массив "assignments".');
+      }
+
+      const rawNewFolders = Array.isArray(data.newFolders) ? data.newFolders : [];
+      const existingFolderMap = new Map((folders || []).map((f) => [f.id, f]));
+      const existingByKey = new Map();
+      for (const f of folders || []) {
+        const key = `${f.parentId || ''}::${String(f.name || '').trim().toLowerCase()}`;
+        existingByKey.set(key, f);
+      }
+      const promptMap = new Map();
+      for (const p of prompts || []) {
+        if (p && p.id && p.title !== SYNC_PROMPT_TITLE) promptMap.set(p.id, p);
+      }
+
+      const warnings = [];
+      const rawTempMap = new Map();
+      for (const nf of rawNewFolders) {
+        const tempId = typeof nf?.tempId === 'string' ? nf.tempId.trim() : '';
+        const name = typeof nf?.name === 'string' ? nf.name.trim() : '';
+        const parentId = nf?.parentId === null || nf?.parentId === undefined || nf?.parentId === '' ? null : String(nf.parentId).trim();
+        if (!tempId || !name) {
+          warnings.push('Пропущена новая папка без tempId или name.');
+          continue;
+        }
+        if (existingFolderMap.has(tempId)) {
+          warnings.push(`tempId "${tempId}" совпадает с существующей папкой и пропущен.`);
+          continue;
+        }
+        if (rawTempMap.has(tempId)) {
+          warnings.push(`Дублирующийся tempId "${tempId}" пропущен.`);
+          continue;
+        }
+        rawTempMap.set(tempId, { tempId, name, parentId });
+      }
+
+      const visiting = new Set();
+      const resolvedTemp = new Map(); // tempId -> { kind: 'existing'|'new', id: string, path: string }
+      const newFoldersToCreate = [];
+      const reusedFolders = [];
+      const newByKey = new Map();
+
+      const getExistingPath = (fid) => this.getFolderPath(fid, folders).map((f) => f.name).join(' / ');
+
+      const resolveTemp = (tempId) => {
+        if (resolvedTemp.has(tempId)) return resolvedTemp.get(tempId);
+        const nf = rawTempMap.get(tempId);
+        if (!nf) return null;
+
+        if (visiting.has(tempId)) {
+          warnings.push(`Обнаружен цикл parentId для "${nf.name}", папка перенесена в корень.`);
+          return null;
+        }
+        visiting.add(tempId);
+
+        let parentKey = '';
+        let parentRef = null;
+        let parentPath = '';
+        if (nf.parentId) {
+          if (existingFolderMap.has(nf.parentId)) {
+            parentKey = nf.parentId;
+            parentRef = nf.parentId;
+            parentPath = getExistingPath(nf.parentId);
+          } else if (rawTempMap.has(nf.parentId) && !visiting.has(nf.parentId)) {
+            const pRes = resolveTemp(nf.parentId);
+            if (pRes) {
+              parentKey = pRes.kind === 'existing' ? pRes.id : `temp:${pRes.id}`;
+              parentRef = pRes.id;
+              parentPath = pRes.path;
+            }
+          } else {
+            if (visiting.has(nf.parentId)) {
+              warnings.push(`Обнаружен цикл parentId для "${nf.name}", папка перенесена в корень.`);
+            } else {
+              warnings.push(`Неизвестный parentId "${nf.parentId}" для "${nf.name}", папка перенесена в корень.`);
+            }
+          }
+        }
+
+        visiting.delete(tempId);
+
+        const dedupKey = `${parentKey}::${nf.name.toLowerCase()}`;
+        const existingMatch = (!parentKey.startsWith('temp:')) ? existingByKey.get(dedupKey) : null;
+        if (existingMatch) {
+          const info = { kind: 'existing', id: existingMatch.id, path: getExistingPath(existingMatch.id) };
+          resolvedTemp.set(tempId, info);
+          reusedFolders.push({ tempId, existingId: existingMatch.id, name: existingMatch.name, path: info.path });
+          return info;
+        }
+
+        const newMatch = newByKey.get(dedupKey);
+        if (newMatch) {
+          const info = { kind: 'new', id: newMatch.tempId, path: newMatch.path };
+          resolvedTemp.set(tempId, info);
+          reusedFolders.push({ tempId, existingId: newMatch.tempId, name: newMatch.name, path: newMatch.path });
+          return info;
+        }
+
+        const fullPath = parentPath ? `${parentPath} / ${nf.name}` : nf.name;
+        const created = { tempId, name: nf.name, parentId: parentRef, path: fullPath };
+        newFoldersToCreate.push(created);
+        newByKey.set(dedupKey, created);
+        const info = { kind: 'new', id: tempId, path: fullPath };
+        resolvedTemp.set(tempId, info);
+        return info;
+      };
+
+      for (const tempId of rawTempMap.keys()) {
+        resolveTemp(tempId);
+      }
+
+      const validAssignments = [];
+      const seenPrompts = new Set();
+      const skipped = {
+        unknownPrompt: 0,
+        duplicate: 0,
+        nullFolder: 0,
+        alreadyAssigned: 0,
+        unknownFolder: 0,
+      };
+
+      for (const item of data.assignments) {
+        const promptId = typeof item?.promptId === 'string' ? item.promptId.trim() : '';
+        const rawFolderId = item?.folderId === null || item?.folderId === undefined || item?.folderId === ''
+          ? null
+          : String(item.folderId).trim();
+
+        if (!promptId || !promptMap.has(promptId)) {
+          skipped.unknownPrompt++;
+          continue;
+        }
+        if (seenPrompts.has(promptId)) {
+          skipped.duplicate++;
+          continue;
+        }
+        seenPrompts.add(promptId);
+
+        const prompt = promptMap.get(promptId);
+        if (onlyUnsorted && prompt.folderId && existingFolderMap.has(prompt.folderId)) {
+          skipped.alreadyAssigned++;
+          continue;
+        }
+
+        if (rawFolderId === null) {
+          skipped.nullFolder++;
+          continue;
+        }
+
+        if (existingFolderMap.has(rawFolderId)) {
+          validAssignments.push({
+            promptId,
+            promptTitle: prompt.title || 'Без названия',
+            targetId: rawFolderId,
+            targetPath: getExistingPath(rawFolderId),
+            targetKind: 'existing',
+          });
+        } else if (resolvedTemp.has(rawFolderId)) {
+          const r = resolvedTemp.get(rawFolderId);
+          validAssignments.push({
+            promptId,
+            promptTitle: prompt.title || 'Без названия',
+            targetId: r.id,
+            targetPath: r.path,
+            targetKind: r.kind,
+          });
+        } else {
+          skipped.unknownFolder++;
+        }
+      }
+
+      const totalSkipped =
+        skipped.unknownPrompt +
+        skipped.duplicate +
+        skipped.nullFolder +
+        skipped.alreadyAssigned +
+        skipped.unknownFolder;
+
+      return {
+        newFoldersToCreate,
+        reusedFolders,
+        validAssignments,
+        skipped,
+        totalSkipped,
+        warnings,
+      };
+    }
+
+    static async applyCatalogPlan(plan) {
+      if (!plan) throw new Error('План каталогизации отсутствует.');
+      const tempToReal = new Map();
+      for (const rf of plan.reusedFolders || []) {
+        if (rf.tempId && rf.existingId && !tempToReal.has(rf.tempId)) {
+          tempToReal.set(rf.tempId, rf.existingId);
+        }
+      }
+      const resolveReal = (id) => {
+        let cur = id;
+        for (let k = 0; k < 20 && cur && tempToReal.has(cur); k++) {
+          const next = tempToReal.get(cur);
+          if (next === cur) break;
+          cur = next;
+        }
+        return cur;
+      };
+
+      let createdFolders = 0;
+      const baseTs = Date.now();
+      for (let i = 0; i < (plan.newFoldersToCreate || []).length; i++) {
+        const nf = plan.newFoldersToCreate[i];
+        const realParentId = nf.parentId ? resolveReal(nf.parentId) : null;
+        const folder = this._makeFolder(nf.name, DEFAULT_FOLDER_COLOR, realParentId, baseTs + i);
+        await db.saveFolder(folder);
+        tempToReal.set(nf.tempId, folder.id);
+        createdFolders++;
+      }
+
+      let assignedPrompts = 0;
+      for (const a of plan.validAssignments || []) {
+        const realFolderId = resolveReal(a.targetId);
+        if (!realFolderId) continue;
+        const existing = await db.getPrompt(a.promptId);
+        if (existing) {
+          await db.updatePromptFolder(a.promptId, realFolderId);
+        } else {
+          await db.savePrompt({
+            id: a.promptId,
+            title: a.promptTitle || 'Без названия',
+            folderId: realFolderId,
+            updatedAt: Date.now(),
+            messages: [],
+            indexedAt: 0,
+          });
+        }
+        assignedPrompts++;
+      }
+
+      if (createdFolders > 0 || assignedPrompts > 0) {
+        driveSync.triggerAutoSync();
+      }
+
+      return { createdFolders, assignedPrompts };
+    }
+
+    static async copyTextToClipboard(text) {
+      let copied = false;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch (e) {}
+      }
+      if (!copied) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.left = '-9999px';
+          ta.style.top = '0';
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          copied = document.execCommand('copy');
+          document.body.removeChild(ta);
+        } catch (e) {}
+      }
+      return copied;
+    }
+
+    static downloadTextFile(filename, text, mimeType = 'text/plain;charset=utf-8') {
+      const blob = new Blob([text], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
     }
   }
 
@@ -1510,14 +2014,10 @@
       --ais-text-disabled: #80868b;
       --ais-bg-hover: rgba(60, 64, 67, 0.08);
       --ais-bg-active: #e8eaed;
-      --ais-accent: #202124;
-      --ais-pill-bg: #ffffff;
-      --ais-pill-hover-bg: rgba(0, 0, 0, 0.04);
-      --ais-pill-active-bg: #ffffff;
-      --ais-pill-active-color: #1b1b1e;
+      --ais-pill-bg: #f1f3f4;
+      --ais-pill-hover-bg: #e8eaed;
       --ais-card-bg: #ffffff;
       --ais-card-shadow: 0 2px 8px rgba(60, 64, 67, 0.2);
-      --ais-dot-bg: #80868b;
       --ais-badge-user: #f1f3f4;
       --ais-badge-user-text: #202124;
       --ais-badge-model: #e8eaed;
@@ -1526,8 +2026,6 @@
       --ais-badge-thought-text: #5f6368;
       --ais-badge-title: #e8eaed;
       --ais-badge-title-text: #202124;
-      --ais-cloud: #5f6368;
-      --ais-cloud-bg: #f1f3f4;
       --ais-success: #1e8e3e;
     }
 
@@ -1545,14 +2043,10 @@
       --ais-text-disabled: #70757a;
       --ais-bg-hover: rgba(255, 255, 255, 0.08);
       --ais-bg-active: rgba(255, 255, 255, 0.12);
-      --ais-accent: #e8eaed;
       --ais-pill-bg: #1e1f20;
       --ais-pill-hover-bg: #28292a;
-      --ais-pill-active-bg: #3c4043;
-      --ais-pill-active-color: #ffffff;
       --ais-card-bg: #28292c;
       --ais-card-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
-      --ais-dot-bg: #5f6368;
       --ais-badge-user: #2d2f31;
       --ais-badge-user-text: #e8eaed;
       --ais-badge-model: #3c4043;
@@ -1561,8 +2055,6 @@
       --ais-badge-thought-text: #9aa0a6;
       --ais-badge-title: #3c4043;
       --ais-badge-title-text: #e8eaed;
-      --ais-cloud: #9aa0a6;
-      --ais-cloud-bg: #2d2f31;
       --ais-success: #81c995;
     }
 
@@ -2090,10 +2582,11 @@
       transition: color 0.15s;
     }
     .ais-breadcrumb-item:hover {
-      color: var(--ais-primary);
+      color: var(--ais-text-primary);
       text-decoration: underline;
     }
-    .ais-breadcrumb-item.active {
+    .ais-breadcrumb-item.active,
+    .ais-breadcrumb-item.current {
       color: var(--ais-primary);
       font-weight: 600;
       cursor: default;
@@ -2666,8 +3159,9 @@
     .ais-lib-top-bar {
       display: flex;
       align-items: center;
-      justify-content: flex-start;
+      justify-content: space-between;
       gap: 10px;
+      min-height: 24px;
       padding: 6px 0 8px 0;
       margin-bottom: 8px;
       border-bottom: 1px solid var(--ais-border-subtle);
@@ -2682,21 +3176,6 @@
       font-size: 13px;
       color: var(--ais-text-secondary);
     }
-    .ais-breadcrumb-item {
-      cursor: pointer;
-      color: var(--ais-text-secondary);
-      transition: color 0.15s;
-    }
-    .ais-breadcrumb-item:hover {
-      color: var(--ais-text-primary);
-      text-decoration: underline;
-    }
-    .ais-breadcrumb-item.current {
-      cursor: default;
-      color: var(--ais-text-primary);
-      font-weight: 600;
-      text-decoration: none;
-    }
     .ais-breadcrumb-sep {
       color: var(--ais-text-disabled);
       font-size: 11px;
@@ -2710,7 +3189,6 @@
       display: inline-flex;
       flex-direction: column;
       align-items: flex-end;
-      margin-left: auto;
       flex-shrink: 0;
       box-sizing: border-box;
     }
@@ -2810,13 +3288,17 @@
       background: #34a853;
       display: inline-block;
       flex-shrink: 0;
-      margin-left: 4px;
-      margin-right: 8px;
+      margin-left: 2px;
+      margin-right: 6px;
       box-shadow: 0 0 3px rgba(52, 168, 83, 0.6);
       cursor: pointer;
       vertical-align: middle;
       align-self: center;
       transition: background 0.2s, transform 0.2s;
+    }
+    .ais-cloud-drive-dot.idle {
+      background: #80868b;
+      box-shadow: none;
     }
     .ais-cloud-drive-dot.syncing {
       background: #fbbc04;
@@ -2918,8 +3400,66 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      margin-left: 8px;
+      margin-left: auto;
+      white-space: nowrap;
+      flex-shrink: 0;
       vertical-align: middle;
+    }
+    .ais-catalog-step {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--ais-border-subtle, var(--ais-border));
+    }
+    .ais-catalog-textarea {
+      width: 100%;
+      min-height: 110px;
+      resize: vertical;
+      box-sizing: border-box;
+      background: var(--ais-bg);
+      color: var(--ais-text);
+      border: 1px solid var(--ais-border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.4;
+      outline: none;
+    }
+    .ais-catalog-textarea:focus {
+      border-color: var(--ais-text-primary, #1f1f1f);
+    }
+    .ais-catalog-preview {
+      background: var(--ais-bg);
+      border: 1px solid var(--ais-border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 12px;
+      color: var(--ais-text);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .ais-catalog-preview-list {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      color: var(--ais-text-secondary);
+    }
+    .ais-catalog-status {
+      font-size: 12px;
+      color: var(--ais-text-secondary);
+    }
+    .ais-catalog-status.error {
+      color: #d93025;
+    }
+    .ais-catalog-status.ok {
+      color: var(--ais-success, #1e8e3e);
     }
   `;
 
@@ -2931,18 +3471,14 @@
       this.expandedFolderIds = new Set();
       this.currentHeaderPromptId = null;
       this.isCreatingHeaderFolder = false;
-      this.filterOptions = {
-        searchUser: GM_getValue('ais_search_user', true),
-        searchModel: GM_getValue('ais_search_model', true),
-        searchThought: GM_getValue('ais_search_thought', true),
-        searchTitle: GM_getValue('ais_search_title', true),
-      };
       this.debounceTimer = null;
 
       // Sidebar & Navigation Integration
       this.showBuildManage = GM_getValue('ais_show_build_manage', false);
+      this.showExploreModalities = GM_getValue('ais_show_explore_modalities', false);
       this.showFolderTags = GM_getValue('ais_show_folder_tags', true);
       this.sidebarFolderFilterQuery = '';
+      this._lastFilterKey = null;
 
       // Library Integration State (https://aistudio.google.com/library)
       this.libSelectedFolderId = 'all';
@@ -2951,20 +3487,90 @@
       this.libSearchResults = null;
       this.isFilteringLibraryTable = false;
       this.searchScopes = {
-        searchTitle: GM_getValue('ais_scope_title', true),
-        searchUser: GM_getValue('ais_scope_user', true),
-        searchModel: GM_getValue('ais_scope_model', true),
-        searchThinking: GM_getValue('ais_scope_thinking', true),
+        searchTitle: GM_getValue('ais_search_searchTitle', true),
+        searchUser: GM_getValue('ais_search_searchUser', true),
+        searchModel: GM_getValue('ais_search_searchModel', true),
+        searchThought: GM_getValue('ais_search_searchThought', true),
       };
     }
 
-    static buildFolderSelectOptions(folders, selectedFolderId = null, includeNew = false) {
+    setSearchScope(key, value) {
+      if (!(key in this.searchScopes)) return;
+      this.searchScopes[key] = !!value;
+      GM_setValue(`ais_search_${key}`, this.searchScopes[key]);
+      this._syncSearchScopeControls();
+    }
+
+    _syncSearchScopeControls() {
+      const chkMap = {
+        searchUser: '#ais-chk-user',
+        searchModel: '#ais-chk-model',
+        searchThought: '#ais-chk-thought',
+        searchTitle: '#ais-chk-title',
+      };
+      for (const [key, sel] of Object.entries(chkMap)) {
+        const chk = document.querySelector(sel);
+        if (chk) chk.checked = !!this.searchScopes[key];
+      }
+      document.querySelectorAll('.ais-scope-dot-btn[data-scope]').forEach((btn) => {
+        const key = btn.getAttribute('data-scope');
+        if (key && key in this.searchScopes) {
+          btn.classList.toggle('active', !!this.searchScopes[key]);
+        }
+      });
+    }
+
+    switchTab(tabName) {
+      this.currentTab = tabName;
+      const tabs = this.modalBackdrop?.querySelectorAll('.ais-tab');
+      tabs?.forEach((t) => t.classList.toggle('active', t.dataset.tab === tabName));
+      this.renderTabContent();
+    }
+
+    _formatIndexStats(allPrompts, totalHint = 0) {
+      const totalCount = Math.max(allPrompts.length, totalHint);
+      const indexedPrompts = allPrompts.filter((p) => p.indexedAt > 0);
+      const withMessages = indexedPrompts.filter((p) => p.messages && p.messages.length > 0).length;
+      const nonChatCount = indexedPrompts.length - withMessages;
+      const label = `Проиндексировано: ${indexedPrompts.length} из ${totalCount} диалогов ${nonChatCount > 0 ? `(${withMessages} с перепиской)` : ''}`;
+      const title = nonChatCount > 0 ? `(${withMessages} с сообщениями, ${nonChatCount} пустых/системных)` : '';
+      return { totalCount, indexedCount: indexedPrompts.length, withMessages, nonChatCount, label, title };
+    }
+
+    async _promptCreateFolder(parentId = null, parentName = '', color = DEFAULT_FOLDER_COLOR) {
+      const message = parentId
+        ? `Создать подпапку внутри "${parentName || ''}":`
+        : 'Введите название новой корневой папки:';
+      const name = prompt(message);
+      if (!name || !name.trim()) return null;
+      return await AISFolderManager.createFolder(name.trim(), color || DEFAULT_FOLDER_COLOR, parentId || null);
+    }
+
+    async _promptRenameFolder(folder) {
+      if (!folder) return null;
+      const newName = prompt(`Переименовать папку "${folder.name}":`, folder.name);
+      if (!newName || !newName.trim() || newName.trim() === folder.name) return null;
+      const trimmed = newName.trim();
+      await AISFolderManager.renameFolder(folder.id, trimmed);
+      return trimmed;
+    }
+
+    async _confirmDeleteFolder(folder) {
+      const confirmed = confirm(
+        `Удалить папку "${folder?.name || ''}" и все её подпапки?\n\n(Все диалоги сохранятся и будут перемещены в категорию "Без папки")`
+      );
+      if (!confirmed) return false;
+      await AISFolderManager.deleteFolder(folder.id);
+      return true;
+    }
+
+    static buildFolderSelectOptions(folders, selectedFolderId = null, includeNew = false, emptyLabel = '(Без папки)') {
       const flattened = AISFolderManager.getFlattenedTree(folders);
-      let options = `<option value="">(Без папки)</option>`;
+      let options = `<option value="">${AISFolderManager.escapeHtml(emptyLabel)}</option>`;
       for (const item of flattened) {
         const indent = item.depth > 0 ? '&nbsp;&nbsp;'.repeat(item.depth) + '└&nbsp;' : '';
         const sel = selectedFolderId === item.id ? 'selected' : '';
-        options += `<option value="${item.id}" ${sel}>${indent}📁 ${item.name}</option>`;
+        options += `<option value="${AISFolderManager.escapeHtml(item.id)}" ${sel}>${indent}📁 ${AISFolderManager.escapeHtml(item.name)}</option>`;
       }
       if (includeNew) {
         options += `<option value="__NEW_FOLDER__">➕ Новая папка...</option>`;
@@ -3008,6 +3614,7 @@
           isDark = true;
         } else {
           const candidates = [
+            document.querySelector('ms-library'),
             document.querySelector('ms-library-page'),
             document.querySelector('.mat-drawer-content'),
             document.querySelector('.mat-drawer-container'),
@@ -3110,12 +3717,7 @@
 
       const tabs = backdrop.querySelectorAll('.ais-tab');
       tabs.forEach((tab) => {
-        tab.addEventListener('click', () => {
-          tabs.forEach((t) => t.classList.remove('active'));
-          tab.classList.add('active');
-          this.currentTab = tab.dataset.tab;
-          this.renderTabContent();
-        });
+        tab.addEventListener('click', () => this.switchTab(tab.dataset.tab));
       });
 
       document.body.appendChild(backdrop);
@@ -3129,13 +3731,11 @@
         let added = 0;
         for (const link of links) {
           const href = link.getAttribute('href') || link.href || '';
-          const match = href.match(/\/prompts\/([a-zA-Z0-9_-]+)/);
-          if (!match) continue;
-          const pId = match[1];
-          if (pId === 'new_chat') continue;
+          const pId = extractPromptId(href);
+          if (!pId) continue;
 
           const title = (link.getAttribute('title') || link.textContent || '').trim() || 'Без названия';
-          if (title === SYNC_PROMPT_TITLE || title.includes('AI Studio Enhancer Sync')) continue;
+          if (isSyncPromptTitle(title)) continue;
 
           apiClient.knownPrompts.set(pId, { id: pId, title, updatedAt: Date.now() });
           const existing = await db.getPrompt(pId);
@@ -3171,11 +3771,7 @@
       this.detectAiStudioTheme();
       await this.syncPromptsFromDom();
       this.modalBackdrop.classList.add('open');
-      const tabs = this.modalBackdrop.querySelectorAll('.ais-tab');
-      tabs.forEach((t) => {
-        t.classList.toggle('active', t.dataset.tab === this.currentTab);
-      });
-      this.renderTabContent();
+      this.switchTab(this.currentTab);
     }
 
     closeModal() {
@@ -3202,14 +3798,10 @@
       const cleanText = text.replace(/^☁️\s*/, '');
       const txt = document.getElementById('ais-settings-sync-status-text');
       const badge = document.getElementById('ais-settings-sync-badge');
-      const dot = document.getElementById('ais-settings-sync-dot');
       if (txt) txt.innerText = cleanText;
       const normalizedState = (state === 'error' ? 'error' : state === 'syncing' ? 'syncing' : state === 'idle' ? 'idle' : 'saved');
       if (badge) {
         badge.className = 'ais-sync-badge ' + normalizedState;
-      }
-      if (dot) {
-        dot.className = 'ais-sync-dot ' + normalizedState;
       }
 
       if (state === 'saved') {
@@ -3244,44 +3836,39 @@
     // UI: SEARCH TAB
     // -----------------------------------------------------------------------
     async renderSearchView(container) {
-      const allPrompts = (await db.getAllPrompts()).filter((p) => p.title !== SYNC_PROMPT_TITLE);
-      const totalCount = Math.max(allPrompts.length, apiClient.knownPrompts.size);
-
-      // Accurate index count based on indexedAt
-      const indexedPrompts = allPrompts.filter((p) => p.indexedAt > 0);
-      const withMessages = indexedPrompts.filter((p) => p.messages && p.messages.length > 0).length;
-      const nonChatCount = indexedPrompts.length - withMessages;
+      const allPrompts = await db.getUserPrompts();
+      const stats = this._formatIndexStats(allPrompts, apiClient.knownPrompts.size);
 
       container.innerHTML = `
         <div class="ais-search-view">
           <div class="ais-search-box">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 11.99 14 9.5 14z"/></svg>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/></svg>
             <input type="text" id="ais-search-input" placeholder="Поиск по сообщениям, ответам и размышлениям..." autofocus />
           </div>
 
           <div class="ais-filters-row">
             <span class="ais-filter-title">Искать по:</span>
             <label class="ais-checkbox-label">
-              <input type="checkbox" id="ais-chk-user" ${this.filterOptions.searchUser ? 'checked' : ''} />
+              <input type="checkbox" id="ais-chk-user" ${this.searchScopes.searchUser ? 'checked' : ''} />
               <span>👤 Сообщения пользователя</span>
             </label>
             <label class="ais-checkbox-label">
-              <input type="checkbox" id="ais-chk-model" ${this.filterOptions.searchModel ? 'checked' : ''} />
+              <input type="checkbox" id="ais-chk-model" ${this.searchScopes.searchModel ? 'checked' : ''} />
               <span>🤖 Ответы ИИ</span>
             </label>
             <label class="ais-checkbox-label">
-              <input type="checkbox" id="ais-chk-thought" ${this.filterOptions.searchThought ? 'checked' : ''} />
+              <input type="checkbox" id="ais-chk-thought" ${this.searchScopes.searchThought ? 'checked' : ''} />
               <span>🧠 "Размышления" (Thinking)</span>
             </label>
             <label class="ais-checkbox-label">
-              <input type="checkbox" id="ais-chk-title" ${this.filterOptions.searchTitle ? 'checked' : ''} />
+              <input type="checkbox" id="ais-chk-title" ${this.searchScopes.searchTitle ? 'checked' : ''} />
               <span>🏷️ Заголовки</span>
             </label>
           </div>
 
           <div class="ais-index-bar">
-            <span id="ais-index-status" title="${nonChatCount > 0 ? `(${withMessages} с сообщениями, ${nonChatCount} пустых/системных)` : ''}">
-              Проиндексировано: ${indexedPrompts.length} из ${totalCount} диалогов ${nonChatCount > 0 ? `(${withMessages} с перепиской)` : ''}
+            <span id="ais-index-status" title="${stats.title}">
+              ${stats.label}
             </span>
             <div class="ais-index-actions">
               <button class="ais-btn-action" id="ais-index-all-btn">
@@ -3315,8 +3902,7 @@
       input.addEventListener('input', triggerSearch);
 
       const updateFilter = (key, val) => {
-        this.filterOptions[key] = val;
-        GM_setValue(`ais_${key}`, val);
+        this.setSearchScope(key, val);
         triggerSearch();
       };
 
@@ -3343,12 +3929,12 @@
 
       container.innerHTML = `<div style="text-align: center; color: var(--ais-text-secondary); margin-top: 30px;">Поиск...</div>`;
 
-      const results = await AISSearchEngine.search(query, this.filterOptions);
+      const results = await AISSearchEngine.search(query, this.searchScopes);
 
       if (results.length === 0) {
         container.innerHTML = `
           <div style="text-align: center; color: var(--ais-text-secondary); margin-top: 40px;">
-            Ничего не найдено по запросу "<b>${AISSearchEngine.escapeRegExp(query)}</b>" с выбранными фильтрами.
+            Ничего не найдено по запросу "<b>${AISFolderManager.escapeHtml(query)}</b>" с выбранными фильтрами.
           </div>
         `;
         return;
@@ -3366,7 +3952,7 @@
         if (res.folderId) {
           const path = AISFolderManager.getFolderPath(res.folderId, allFolders);
           if (path.length > 0) {
-            folderBadge = `<span style="font-size: 11px; background: rgba(26,115,232,0.12); color: var(--ais-primary); padding: 1px 6px; border-radius: 10px;">📁 ${path.map((f) => f.name).join(' / ')}</span>`;
+            folderBadge = `<span style="font-size: 11px; background: rgba(26,115,232,0.12); color: var(--ais-primary); padding: 1px 6px; border-radius: 10px;">📁 ${AISFolderManager.escapeHtml(path.map((f) => f.name).join(' / '))}</span>`;
           }
         }
 
@@ -3388,7 +3974,7 @@
         card.innerHTML = `
           <div class="ais-result-header">
             <div class="ais-result-title">
-              <span>💬 ${res.title}</span>
+              <span>💬 ${AISFolderManager.escapeHtml(res.title)}</span>
               ${folderBadge}
               <span style="font-size: 11px; background: rgba(128,128,128,0.15); padding: 1px 6px; border-radius: 10px; color: var(--ais-text-secondary)">
                 ${res.matchCount} совп.
@@ -3425,13 +4011,12 @@
       });
 
       buttonEl.innerText = '🔄 Индексировать все';
-      const allPrompts = (await db.getAllPrompts()).filter((p) => p.title !== SYNC_PROMPT_TITLE);
-      const indexedPrompts = allPrompts.filter((p) => p.indexedAt > 0);
-      const withMessages = indexedPrompts.filter((p) => p.messages && p.messages.length > 0).length;
-      const nonChatCount = indexedPrompts.length - withMessages;
+      const allPrompts = await db.getUserPrompts();
+      const stats = this._formatIndexStats(allPrompts);
 
       if (statusEl) {
-        statusEl.innerText = `Проиндексировано: ${indexedPrompts.length} из ${allPrompts.length} диалогов ${nonChatCount > 0 ? `(${withMessages} с перепиской)` : ''}`;
+        statusEl.innerText = stats.label;
+        statusEl.title = stats.title;
       }
     }
 
@@ -3440,14 +4025,7 @@
     // -----------------------------------------------------------------------
     async renderFoldersView(container) {
       const folders = await db.getAllFolders();
-      const prompts = (await db.getAllPrompts()).filter((p) => p.title !== SYNC_PROMPT_TITLE);
-
-      for (const [id, kp] of apiClient.knownPrompts.entries()) {
-        if (kp.title === SYNC_PROMPT_TITLE) continue;
-        if (!prompts.some((p) => p.id === id)) {
-          prompts.push({ id, title: kp.title, folderId: null, updatedAt: kp.updatedAt });
-        }
-      }
+      const prompts = AISFolderManager.getMergedPrompts(await db.getUserPrompts());
 
       container.innerHTML = `
         <div class="ais-folders-view">
@@ -3471,9 +4049,8 @@
       this.renderFolderPrompts(prompts, folders);
 
       container.querySelector('#ais-create-folder-btn').addEventListener('click', async () => {
-        const name = prompt('Введите имя новой папки (в корневой каталог):');
-        if (name && name.trim()) {
-          const newF = await AISFolderManager.createFolder(name.trim(), '#1a73e8', null);
+        const newF = await this._promptCreateFolder(null);
+        if (newF) {
           this.selectedFolderId = newF.id;
           this.renderTabContent();
         }
@@ -3485,7 +4062,7 @@
       if (!tree) return;
 
       const totalCount = prompts.length;
-      const uncategorizedCount = prompts.filter((p) => !p.folderId).length;
+      const uncategorizedCount = AISFolderManager.getUnsortedPrompts(folders, prompts).length;
 
       let html = `
         <div class="ais-folder-item ${this.selectedFolderId === 'all' ? 'active' : ''}" data-fid="all">
@@ -3505,12 +4082,12 @@
         <hr style="border: none; border-top: 1px solid var(--ais-border); margin: 6px 0;" />
       `;
 
-      const treeRoots = AISFolderManager.buildFolderTree(folders);
+      const treeRoots = AISFolderManager.buildFolderTree(folders, prompts);
 
       const renderTreeNode = (node, depth = 0) => {
         const hasChildren = node.children && node.children.length > 0;
         const isExpanded = this.expandedFolderIds.has(node.id);
-        const directCount = prompts.filter((p) => p.folderId === node.id).length;
+        const directCount = node.directCount;
         const paddingLeft = depth * 14 + 6;
 
         let nodeHtml = `
@@ -3521,8 +4098,8 @@
                   ? `<button class="ais-folder-toggle" data-toggleid="${node.id}" title="${isExpanded ? 'Свернуть' : 'Развернуть'}">${isExpanded ? '▼' : '▶'}</button>`
                   : `<span style="width:16px; display:inline-block;"></span>`
               }
-              <span style="color:${node.color || '#1a73e8'}; flex-shrink:0;">📁</span>
-              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${node.name}">${node.name}</span>
+              <span style="color:${AISFolderManager.escapeHtml(node.color || DEFAULT_FOLDER_COLOR)}; flex-shrink:0;">📁</span>
+              <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${AISFolderManager.escapeHtml(node.name)}">${AISFolderManager.escapeHtml(node.name)}</span>
             </div>
             <div style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
               <span class="ais-folder-count">${directCount}</span>
@@ -3577,9 +4154,8 @@
           e.stopPropagation();
           const pId = btn.dataset.parentid;
           const parentFolder = folders.find((f) => f.id === pId);
-          const name = prompt(`Создать подпапку внутри "${parentFolder?.name || ''}":`);
-          if (name && name.trim()) {
-            const newF = await AISFolderManager.createFolder(name.trim(), '#1a73e8', pId);
+          const newF = await this._promptCreateFolder(pId, parentFolder?.name);
+          if (newF) {
             this.expandedFolderIds.add(pId);
             this.selectedFolderId = newF.id;
             this.renderTabContent();
@@ -3590,12 +4166,8 @@
       tree.querySelectorAll('.ais-rename-btn').forEach((btn) => {
         btn.addEventListener('click', async (e) => {
           e.stopPropagation();
-          const fid = btn.dataset.renameid;
-          const target = folders.find((f) => f.id === fid);
-          if (!target) return;
-          const newName = prompt(`Переименовать папку "${target.name}":`, target.name);
-          if (newName && newName.trim() && newName.trim() !== target.name) {
-            await AISFolderManager.renameFolder(fid, newName.trim());
+          const target = folders.find((f) => f.id === btn.dataset.renameid);
+          if (await this._promptRenameFolder(target)) {
             this.renderTabContent();
           }
         });
@@ -3604,11 +4176,9 @@
       tree.querySelectorAll('.ais-folder-del-btn').forEach((btn) => {
         btn.addEventListener('click', async (e) => {
           e.stopPropagation();
-          const fid = btn.dataset.delid;
-          const target = folders.find((f) => f.id === fid);
-          if (confirm(`Удалить папку "${target?.name || ''}" и все её подпапки?\n\n(Все диалоги сохранятся и будут перемещены в категорию "Без папки")`)) {
-            await AISFolderManager.deleteFolder(fid);
-            if (this.selectedFolderId === fid) this.selectedFolderId = 'all';
+          const target = folders.find((f) => f.id === btn.dataset.delid);
+          if (target && (await this._confirmDeleteFolder(target))) {
+            if (this.selectedFolderId === target.id) this.selectedFolderId = 'all';
             this.renderTabContent();
           }
         });
@@ -3631,25 +4201,40 @@
         path.forEach((f, idx) => {
           const isLast = idx === path.length - 1;
           if (isLast) {
-            breadcrumbsHtml += `<span class="ais-breadcrumb-item active">📁 ${f.name}</span>`;
+            breadcrumbsHtml += `<span class="ais-breadcrumb-item active">📁 ${AISFolderManager.escapeHtml(f.name)}</span>`;
           } else {
-            breadcrumbsHtml += `<span class="ais-breadcrumb-item" data-fid="${f.id}">📁 ${f.name}</span> <span>/</span> `;
+            breadcrumbsHtml += `<span class="ais-breadcrumb-item" data-fid="${f.id}">📁 ${AISFolderManager.escapeHtml(f.name)}</span> <span>/</span> `;
           }
         });
       }
       breadcrumbsHtml += '</div>';
 
-      // 2. Direct subfolder chips if folder has children
+      // 2. Direct subfolder chips if folder has children (or quick AI cataloging button in Unassigned)
       let chipsHtml = '';
-      if (this.selectedFolderId !== 'all' && this.selectedFolderId !== 'unassigned') {
+      if (this.selectedFolderId === 'unassigned') {
+        const unsortedCount = AISFolderManager.getUnsortedPrompts(folders, prompts).length;
+        if (unsortedCount > 0) {
+          chipsHtml += `
+            <div class="ais-subfolder-chips">
+              <button class="ais-subfolder-add-chip" id="ais-jump-to-catalog-btn" title="Подготовить промпт для нейросети и загрузить JSON-ответ">
+                🤖 Каталогизировать через AI (${unsortedCount})
+              </button>
+            </div>
+          `;
+        }
+      } else if (this.selectedFolderId !== 'all') {
+        const directCounts = new Map();
+        for (const p of prompts) {
+          if (p.folderId) directCounts.set(p.folderId, (directCounts.get(p.folderId) || 0) + 1);
+        }
         const subfolders = folders.filter((f) => f.parentId === this.selectedFolderId);
         chipsHtml += `<div class="ais-subfolder-chips">`;
         if (subfolders.length > 0) {
           for (const sf of subfolders) {
-            const count = prompts.filter((p) => p.folderId === sf.id).length;
+            const count = directCounts.get(sf.id) || 0;
             chipsHtml += `
               <button class="ais-subfolder-chip" data-fid="${sf.id}">
-                📁 ${sf.name} <span class="ais-folder-count">${count}</span>
+                📁 ${AISFolderManager.escapeHtml(sf.name)} <span class="ais-folder-count">${count}</span>
               </button>
             `;
           }
@@ -3662,7 +4247,7 @@
       // 3. Filtered prompts
       let filtered = prompts;
       if (this.selectedFolderId === 'unassigned') {
-        filtered = prompts.filter((p) => !p.folderId);
+        filtered = AISFolderManager.getUnsortedPrompts(folders, prompts);
       } else if (this.selectedFolderId !== 'all') {
         filtered = prompts.filter((p) => p.folderId === this.selectedFolderId);
       }
@@ -3680,7 +4265,7 @@
           promptsHtml += `
             <div class="ais-folder-prompt-row">
               <span class="ais-folder-prompt-name" data-pid="${p.id}">
-                💬 ${p.title || 'Без названия'}
+                💬 ${AISFolderManager.escapeHtml(p.title || 'Без названия')}
               </span>
               <div style="display:flex; align-items:center; gap:8px;">
                 <select class="ais-folder-select" data-pid="${p.id}">
@@ -3707,14 +4292,20 @@
         btn.addEventListener('click', async () => {
           const pId = btn.dataset.parentid;
           const parentFolder = folders.find((f) => f.id === pId);
-          const name = prompt(`Создать подпапку внутри "${parentFolder?.name || ''}":`);
-          if (name && name.trim()) {
-            const newF = await AISFolderManager.createFolder(name.trim(), '#1a73e8', pId);
+          const newF = await this._promptCreateFolder(pId, parentFolder?.name);
+          if (newF) {
             this.expandedFolderIds.add(pId);
             this.selectedFolderId = newF.id;
             this.renderTabContent();
           }
         });
+      });
+
+      content.querySelector('#ais-jump-to-catalog-btn')?.addEventListener('click', async () => {
+        this.switchTab('settings');
+        setTimeout(() => {
+          document.getElementById('ais-catalog-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 80);
       });
 
       content.querySelectorAll('.ais-folder-prompt-name').forEach((el) => {
@@ -3739,9 +4330,7 @@
     // UI: SETTINGS & CLOUD SYNC TAB
     // -----------------------------------------------------------------------
     async renderSettingsView(container) {
-      await this.syncPromptsFromDom();
-
-      const allPrompts = (await db.getAllPrompts()).filter((p) => p.title !== SYNC_PROMPT_TITLE);
+      const allPrompts = await db.getUserPrompts();
       const folders = await db.getAllFolders();
       const lastSync = GM_getValue('ais_last_sync_timestamp', null);
       const lastSyncStr = lastSync ? `Последняя синхронизация: ${new Date(lastSync).toLocaleString()}` : 'Последняя синхронизация: Еще не выполнялась';
@@ -3829,6 +4418,57 @@
             </div>
           </div>
 
+          <!-- CARD 3.5: AI CATALOGING (PROMPT EXPORT -> JSON IMPORT) -->
+          <div class="ais-settings-card" id="ais-catalog-card">
+            <div class="ais-settings-card-title">
+              <span>🤖 AI-каталогизация неотсортированных диалогов</span>
+            </div>
+            <div class="ais-settings-desc">
+              Скрипт формирует промпт с текущей структурой папок (${folders.length}) и списком неотсортированных диалогов (${AISFolderManager.getUnsortedPrompts(folders, AISFolderManager.getMergedPrompts(allPrompts)).length}). Отправьте его любой нейросети, затем загрузите JSON-ответ файлом (.json / .txt) или вставьте текстом ниже.
+            </div>
+
+            <div class="ais-catalog-step">
+              <div class="ais-settings-desc"><b>Шаг 1.</b> Подготовка промпта</div>
+              <label class="ais-checkbox-label">
+                <input type="checkbox" id="ais-cat-include-snippets" checked />
+                <span>Добавлять фрагмент первого сообщения пользователя (до 180 символов, повышает точность)</span>
+              </label>
+              <label class="ais-checkbox-label">
+                <input type="checkbox" id="ais-cat-allow-new" checked />
+                <span>Разрешить нейросети предлагать новые папки (<code>newFolders</code>)</span>
+              </label>
+              <div class="ais-btn-group" style="flex-wrap:wrap; align-items:center;">
+                <button class="ais-btn-action" id="ais-cat-copy-prompt">📋 Скопировать промпт</button>
+                <button class="ais-btn-action" id="ais-cat-download-prompt">💾 Скачать промпт (.txt)</button>
+                <span class="ais-catalog-status" id="ais-cat-prompt-status"></span>
+              </div>
+            </div>
+
+            <div class="ais-catalog-step">
+              <div class="ais-settings-desc"><b>Шаг 2.</b> Ответ нейросети (JSON или .json / .txt файл)</div>
+              <label class="ais-checkbox-label">
+                <input type="checkbox" id="ais-cat-only-unsorted" checked />
+                <span>Не перезаписывать уже распределённые по папкам диалоги</span>
+              </label>
+              <div class="ais-btn-group" style="flex-wrap:wrap; align-items:center;">
+                <button class="ais-btn-action" id="ais-cat-upload-btn">📂 Загрузить файл (.json / .txt)</button>
+                <input type="file" id="ais-cat-file-input" accept=".json,.txt,text/plain,application/json" style="display:none;" />
+                <button class="ais-btn-action" id="ais-cat-parse-btn">🔍 Проверить и показать план</button>
+                <button class="ais-btn-action" id="ais-cat-clear-btn">✕ Очистить</button>
+              </div>
+              <textarea id="ais-cat-response-text" class="ais-catalog-textarea" placeholder="Вставьте сюда ответ нейросети (чистый JSON или Markdown-блок с JSON)..."></textarea>
+              <div class="ais-catalog-status" id="ais-cat-parse-status"></div>
+            </div>
+
+            <div class="ais-catalog-step" id="ais-cat-preview-wrap" style="display:none;">
+              <div class="ais-settings-desc"><b>Шаг 3.</b> Предпросмотр изменений перед применением</div>
+              <div class="ais-catalog-preview" id="ais-cat-preview-box"></div>
+              <div class="ais-btn-group">
+                <button class="ais-btn-action" id="ais-cat-apply-btn" style="font-weight:600;">✅ Применить каталогизацию</button>
+              </div>
+            </div>
+          </div>
+
           <!-- CARD 4: SIDEBAR NAVIGATION & SERVICES -->
           <div class="ais-settings-card">
             <div class="ais-settings-card-title">
@@ -3840,6 +4480,13 @@
                 <span class="ais-settings-desc">По умолчанию разделы BUILD и MANAGE скрыты из бокового меню для компактности и перенесены в выпадающее меню шестерёнки ⚙️ внизу сайдбара.</span>
               </div>
               <input type="checkbox" id="ais-set-show-build-manage" ${this.showBuildManage ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--ais-primary);" />
+            </div>
+            <div class="ais-settings-row">
+              <div class="ais-settings-row-info">
+                <span class="ais-settings-label">Отображать разделы Images, Video, Audio, Decisions в EXPLORE</span>
+                <span class="ais-settings-desc">По умолчанию скрыты, чтобы освободить место по вертикали для дерева папок под пунктом History (Playground и History всегда видны).</span>
+              </div>
+              <input type="checkbox" id="ais-set-show-explore-modalities" ${this.showExploreModalities ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--ais-primary);" />
             </div>
             <div class="ais-settings-row">
               <div class="ais-settings-row-info">
@@ -3862,27 +4509,22 @@
       });
 
       container.querySelector('#ais-set-show-build-manage')?.addEventListener('change', (e) => {
-        this.showBuildManage = e.target.checked;
-        GM_setValue('ais_show_build_manage', this.showBuildManage);
-        const navContainer = document.querySelector('ms-nav-items-main-v2, nav .flat-left-nav, nav');
-        if (navContainer) this.applyBuildManageVisibility(navContainer);
+        this.applySidebarToggle('showBuildManage', e.target.checked);
+      });
+
+      container.querySelector('#ais-set-show-explore-modalities')?.addEventListener('change', (e) => {
+        this.applySidebarToggle('showExploreModalities', e.target.checked);
       });
 
       container.querySelector('#ais-set-show-folder-tags')?.addEventListener('change', (e) => {
-        this.showFolderTags = e.target.checked;
-        GM_setValue('ais_show_folder_tags', this.showFolderTags);
-        const table = document.querySelector('table');
-        if (table) this.applyLibraryFilter(table);
+        this.applySidebarToggle('showFolderTags', e.target.checked);
       });
 
       container.querySelector('#ais-btn-manual-push').addEventListener('click', () => this.handleDrivePush());
       container.querySelector('#ais-btn-manual-pull').addEventListener('click', () => this.handleDrivePull());
 
       container.querySelector('#ais-btn-reindex-all').addEventListener('click', async () => {
-        this.currentTab = 'search';
-        this.renderTabContent();
-        const tabs = this.modalBackdrop.querySelectorAll('.ais-tab');
-        tabs.forEach((t) => t.classList.toggle('active', t.dataset.tab === 'search'));
+        this.switchTab('search');
         const indexBtn = document.getElementById('ais-index-all-btn');
         if (indexBtn) this.handleStartIndexing(indexBtn);
       });
@@ -3915,12 +4557,161 @@
           }
         }
       });
+
+      // AI Cataloging handlers
+      let pendingCatalogPlan = null;
+      const catPromptStatus = container.querySelector('#ais-cat-prompt-status');
+      const catParseStatus = container.querySelector('#ais-cat-parse-status');
+      const catTextarea = container.querySelector('#ais-cat-response-text');
+      const catFileInput = container.querySelector('#ais-cat-file-input');
+      const catPreviewWrap = container.querySelector('#ais-cat-preview-wrap');
+      const catPreviewBox = container.querySelector('#ais-cat-preview-box');
+      const catApplyBtn = container.querySelector('#ais-cat-apply-btn');
+
+      const setStatus = (el, text, cls = '') => {
+        if (!el) return;
+        el.textContent = text;
+        el.className = 'ais-catalog-status' + (cls ? ' ' + cls : '');
+      };
+
+      const getPromptOpts = () => ({
+        includeSnippets: !!container.querySelector('#ais-cat-include-snippets')?.checked,
+        allowNewFolders: !!container.querySelector('#ais-cat-allow-new')?.checked,
+      });
+
+      const exportCatalogPrompt = async (mode) => {
+        try {
+          const built = await AISFolderManager.buildCatalogPrompt(getPromptOpts());
+          if (built.unsortedCount === 0) {
+            setStatus(catPromptStatus, 'Нет неотсортированных диалогов.', 'ok');
+            return;
+          }
+          const kb = (built.charCount / 1024).toFixed(1);
+          const fname = `aistudio_catalog_prompt_${new Date().toISOString().slice(0, 10)}.txt`;
+          if (mode === 'copy') {
+            const copied = await AISFolderManager.copyTextToClipboard(built.promptText);
+            if (copied) {
+              setStatus(catPromptStatus, `Скопировано: ${built.unsortedCount} диалогов, ${built.folderCount} папок (~${kb} KB)`, 'ok');
+            } else {
+              AISFolderManager.downloadTextFile(fname, built.promptText);
+              setStatus(catPromptStatus, `Буфер недоступен — промпт скачан файлом (~${kb} KB)`, 'ok');
+            }
+          } else {
+            AISFolderManager.downloadTextFile(fname, built.promptText);
+            setStatus(catPromptStatus, `Скачан ${fname}: ${built.unsortedCount} диалогов (~${kb} KB)`, 'ok');
+          }
+        } catch (err) {
+          setStatus(catPromptStatus, 'Ошибка: ' + err.message, 'error');
+        }
+      };
+
+      container.querySelector('#ais-cat-copy-prompt')?.addEventListener('click', () => exportCatalogPrompt('copy'));
+      container.querySelector('#ais-cat-download-prompt')?.addEventListener('click', () => exportCatalogPrompt('download'));
+
+      const runPreview = async () => {
+        pendingCatalogPlan = null;
+        if (catPreviewWrap) catPreviewWrap.style.display = 'none';
+        try {
+          const curFolders = await db.getAllFolders();
+          const curPrompts = AISFolderManager.getMergedPrompts(await db.getAllPrompts());
+          const onlyUnsorted = !!container.querySelector('#ais-cat-only-unsorted')?.checked;
+          const plan = AISFolderManager.parseCatalogResponse(catTextarea?.value || '', curFolders, curPrompts, { onlyUnsorted });
+          pendingCatalogPlan = plan;
+
+          const esc = AISFolderManager.escapeHtml;
+          const summaryParts = [
+            `Новых папок: <b>${plan.newFoldersToCreate.length}</b>`,
+            `Переиспользовано: <b>${plan.reusedFolders.length}</b>`,
+            `К назначению: <b>${plan.validAssignments.length}</b>`,
+            `Пропущено: <b>${plan.totalSkipped}</b>`,
+          ];
+
+          let html = `<div>${summaryParts.join(' &nbsp;|&nbsp; ')}</div>`;
+
+          if (plan.totalSkipped > 0) {
+            const reasons = [];
+            if (plan.skipped.nullFolder) reasons.push(`null: ${plan.skipped.nullFolder}`);
+            if (plan.skipped.alreadyAssigned) reasons.push(`уже в папке: ${plan.skipped.alreadyAssigned}`);
+            if (plan.skipped.unknownPrompt) reasons.push(`неизв. диалог: ${plan.skipped.unknownPrompt}`);
+            if (plan.skipped.unknownFolder) reasons.push(`неизв. папка: ${plan.skipped.unknownFolder}`);
+            if (plan.skipped.duplicate) reasons.push(`дубликаты: ${plan.skipped.duplicate}`);
+            html += `<div class="ais-catalog-status">Причины пропуска: ${esc(reasons.join(', '))}</div>`;
+          }
+
+          if (plan.warnings.length > 0) {
+            html += `<div class="ais-catalog-status error">${plan.warnings.slice(0, 5).map((w) => '⚠ ' + esc(w)).join('<br/>')}</div>`;
+          }
+
+          if (plan.newFoldersToCreate.length > 0) {
+            html += `<div><b>Новые папки:</b></div><ul class="ais-catalog-preview-list">${plan.newFoldersToCreate.map((f) => `<li>${esc(f.path)}</li>`).join('')}</ul>`;
+          }
+
+          if (plan.validAssignments.length > 0) {
+            const sample = plan.validAssignments.slice(0, 15);
+            html += `<div><b>Примеры распределения (${sample.length} из ${plan.validAssignments.length}):</b></div><ul class="ais-catalog-preview-list">${sample.map((a) => `<li>${esc(a.promptTitle)} → <b>${esc(a.targetPath)}</b></li>`).join('')}</ul>`;
+          }
+
+          if (catPreviewBox) catPreviewBox.innerHTML = html;
+          if (catPreviewWrap) catPreviewWrap.style.display = 'flex';
+          if (catApplyBtn) {
+            catApplyBtn.disabled = plan.newFoldersToCreate.length === 0 && plan.validAssignments.length === 0;
+          }
+          setStatus(catParseStatus, 'План проверен и готов к применению.', 'ok');
+        } catch (err) {
+          setStatus(catParseStatus, 'Ошибка разбора: ' + err.message, 'error');
+        }
+      };
+
+      container.querySelector('#ais-cat-parse-btn')?.addEventListener('click', runPreview);
+
+      container.querySelector('#ais-cat-upload-btn')?.addEventListener('click', () => {
+        catFileInput?.click();
+      });
+
+      catFileInput?.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = async (ev) => {
+          if (catTextarea) catTextarea.value = String(ev.target?.result || '');
+          setStatus(catParseStatus, `Загружен файл: ${file.name}`, 'ok');
+          await runPreview();
+        };
+        reader.onerror = () => setStatus(catParseStatus, 'Не удалось прочитать файл.', 'error');
+        reader.readAsText(file, 'utf-8');
+        e.target.value = '';
+      });
+
+      container.querySelector('#ais-cat-clear-btn')?.addEventListener('click', () => {
+        pendingCatalogPlan = null;
+        if (catTextarea) catTextarea.value = '';
+        if (catPreviewWrap) catPreviewWrap.style.display = 'none';
+        setStatus(catParseStatus, '');
+      });
+
+      catApplyBtn?.addEventListener('click', async () => {
+        if (!pendingCatalogPlan) return;
+        try {
+          catApplyBtn.disabled = true;
+          const res = await AISFolderManager.applyCatalogPlan(pendingCatalogPlan);
+          pendingCatalogPlan = null;
+          await this.renderSidebarTreeContent();
+          await this.renderBreadcrumbs();
+          const table = document.querySelector(SEL_TABLE);
+          if (table) await this.applyLibraryFilter(table, true);
+          alert(`✅ Каталогизация применена!\n\nСоздано папок: ${res.createdFolders}\nРаспределено диалогов: ${res.assignedPrompts}`);
+          this.renderTabContent();
+        } catch (err) {
+          catApplyBtn.disabled = false;
+          setStatus(catParseStatus, 'Ошибка применения: ' + err.message, 'error');
+        }
+      });
     }
 
     async refreshFolderCounts() {
       if (this.currentTab === 'folders' && this.modalBackdrop?.classList.contains('open')) {
         const folders = await db.getAllFolders();
-        const prompts = (await db.getAllPrompts()).filter((p) => p.title !== SYNC_PROMPT_TITLE);
+        const prompts = await db.getUserPrompts();
         this.renderFolderList(folders, prompts);
       }
       this.renderSidebarTreeContent();
@@ -3997,16 +4788,8 @@
           if (!syncId) return;
 
           const rawData = await apiClient.fetchRawPrompt(syncId);
-          let root = rawData;
-          if (Array.isArray(root) && root.length === 1 && Array.isArray(root[0])) {
-            root = root[0];
-          }
-
-          const turnText = AISParser.findSyncPayload(root) || AISParser.extractTextFromTurn(root[2]?.[0] || []);
-          if (turnText && turnText.startsWith('AIS_SYNC_PAYLOAD::')) {
-            const jsonStr = decodeURIComponent(turnText.replace('AIS_SYNC_PAYLOAD::', ''));
-            const data = JSON.parse(jsonStr);
-
+          const data = AISParser.extractSyncPayloadData(rawData);
+          if (data) {
             const localTimestamp = GM_getValue('ais_last_sync_timestamp', 0);
             if (data.syncTimestamp && data.syncTimestamp > localTimestamp + 30000) {
               console.log('[AIS Enhancer] Newer cloud sync found on Google Drive. Auto-applying...');
@@ -4033,7 +4816,7 @@
         this.observeNativeSettingsMenu();
 
         // 3. Library page specific integration
-        const isLibrary = window.location.pathname.includes('/library') || window.location.pathname.endsWith('/prompts');
+        const isLibrary = isLibraryPage();
         const launcher = document.getElementById('ais-launcher-btn');
         if (isLibrary) {
           // Hide floating launcher on Library page to keep UI clean and uncluttered
@@ -4053,25 +4836,59 @@
           }
           const driveDot = document.getElementById('ais-cloud-drive-dot');
           if (driveDot) driveDot.style.display = 'none';
-          const oldWidget = document.getElementById('ais-cloud-drive-widget');
-          if (oldWidget) oldWidget.remove();
         }
       }, 800);
     }
 
+    applySidebarToggle(key, value) {
+      const storageKeys = {
+        showBuildManage: 'ais_show_build_manage',
+        showExploreModalities: 'ais_show_explore_modalities',
+        showFolderTags: 'ais_show_folder_tags',
+      };
+      this[key] = value;
+      GM_setValue(storageKeys[key], value);
+      if (key === 'showFolderTags') {
+        const table = document.querySelector(SEL_TABLE);
+        if (table) this.applyLibraryFilter(table, true);
+        return;
+      }
+      const nav = document.querySelector(SEL_NAV);
+      if (nav) {
+        if (key === 'showBuildManage') this.applyBuildManageVisibility(nav);
+        else this.applyExploreModalitiesVisibility(nav);
+      }
+      this.adjustTreeElasticHeight();
+    }
+
     ensureSidebarIntegration() {
-      const navContainer = document.querySelector('ms-nav-items-main-v2, nav .flat-left-nav, nav');
+      const navContainer = document.querySelector(SEL_NAV);
       if (!navContainer) return;
 
-      // 1. Apply visibility of BUILD and MANAGE
+      // 1. Apply visibility of BUILD/MANAGE and EXPLORE modality items
       this.applyBuildManageVisibility(navContainer);
+      this.applyExploreModalitiesVisibility(navContainer);
 
       // 2. Mount folder tree under History in EXPLORE
       this.ensureSidebarFolderTree(navContainer);
+    }
 
-      // Clean up legacy gear entry if present
-      const oldGear = document.getElementById('ais-sidebar-gear-entry');
-      if (oldGear) oldGear.remove();
+    applyExploreModalitiesVisibility(navContainer) {
+      const modalityNav = navContainer.querySelector('ms-playground-modality-nav');
+      if (!modalityNav) return;
+      const shouldHide = !this.showExploreModalities;
+      const items = modalityNav.querySelectorAll('a.playground-modality-item, a[href*="/prompts/new_chat"]');
+      items.forEach((el) => {
+        const href = el.getAttribute('href') || '';
+        const text = (el.textContent || '').trim();
+        if (href.includes('/library')) return;
+        const isPlayground = el.classList.contains('playground-link') || /playground/i.test(text);
+        if (isPlayground) {
+          el.style.display = '';
+          return;
+        }
+        el.style.display = shouldHide ? 'none' : '';
+      });
     }
 
     applyBuildManageVisibility(navContainer) {
@@ -4092,7 +4909,10 @@
     }
 
     observeNativeSettingsMenu() {
-      if (this._nativeMenuObserved) return;
+      if (this._nativeMenuObserved) {
+        this._scanSettingsMenus?.();
+        return;
+      }
       this._nativeMenuObserved = true;
 
       const injectIntoMenu = (menuPanel) => {
@@ -4130,9 +4950,19 @@
             </span>
             <span>Google Drive и Синхронизация</span>
           </div>
+          <div class="ais-native-menu-item" id="ais-native-opt-catalog">
+            <span class="ais-native-menu-icon">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-7 14l-5-5 1.41-1.41L12 14.17l4.59-4.58L18 11l-6 6z"/></svg>
+            </span>
+            <span>AI-каталогизация диалогов</span>
+          </div>
           <label class="ais-native-menu-toggle">
             <span>Показать BUILD/MANAGE в меню</span>
             <input type="checkbox" id="ais-native-toggle-bm" ${this.showBuildManage ? 'checked' : ''} />
+          </label>
+          <label class="ais-native-menu-toggle">
+            <span>Показать Images/Video/Audio/Decisions</span>
+            <input type="checkbox" id="ais-native-toggle-modalities" ${this.showExploreModalities ? 'checked' : ''} />
           </label>
           <label class="ais-native-menu-toggle">
             <span>Показать теги папок в списке</span>
@@ -4170,33 +5000,64 @@
           this.currentTab = 'settings';
           this.openModal();
         });
+        container.querySelector('#ais-native-opt-catalog')?.addEventListener('click', async () => {
+          closeNativeMenu();
+          this.currentTab = 'settings';
+          await this.openModal();
+          setTimeout(() => {
+            document.getElementById('ais-catalog-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 80);
+        });
         container.querySelector('#ais-native-toggle-bm')?.addEventListener('change', (e) => {
-          this.showBuildManage = e.target.checked;
-          GM_setValue('ais_show_build_manage', this.showBuildManage);
-          const nav = document.querySelector('ms-nav-items-main-v2, nav .flat-left-nav, nav');
-          if (nav) this.applyBuildManageVisibility(nav);
+          this.applySidebarToggle('showBuildManage', e.target.checked);
+        });
+        container.querySelector('#ais-native-toggle-modalities')?.addEventListener('change', (e) => {
+          this.applySidebarToggle('showExploreModalities', e.target.checked);
         });
         container.querySelector('#ais-native-toggle-folder-tags')?.addEventListener('change', (e) => {
-          this.showFolderTags = e.target.checked;
-          GM_setValue('ais_show_folder_tags', this.showFolderTags);
-          const table = document.querySelector('table.library-table, table[role="table"]');
-          if (table) this.applyLibraryFilter(table);
+          this.applySidebarToggle('showFolderTags', e.target.checked);
         });
       };
 
-      const observer = new MutationObserver(() => {
+      const scanPanels = () => {
         const panels = document.querySelectorAll('.cdk-overlay-container .mat-mdc-menu-panel:not(.ais-native-menu-injected)');
         panels.forEach((p) => {
-          const settingsBtn = document.querySelector('button[aria-label="Settings"], button.trigger-button');
-          const isSettingsOpen = settingsBtn && (settingsBtn.getAttribute('aria-expanded') === 'true' || settingsBtn.classList.contains('cdk-focused'));
-          const text = p.textContent.toLowerCase();
-          if (isSettingsOpen || text.includes('theme') || text.includes('тема') || text.includes('keyboard') || text.includes('shortcuts')) {
+          const text = (p.textContent || '').toLowerCase();
+          if (text.includes('products and apps') || text.includes('google antigravity')) return;
+          const isMainSettingsMenu =
+            p.classList.contains('settings-menu') ||
+            !!p.querySelector('[data-test-id="user-settings-menu"]') ||
+            text.includes('user settings') ||
+            text.includes('privacy policy') ||
+            text.includes('terms of service') ||
+            text.includes('send feedback') ||
+            text.includes('theme') ||
+            text.includes('тема') ||
+            text.includes('keyboard') ||
+            text.includes('shortcuts');
+          if (isMainSettingsMenu) {
             injectIntoMenu(p);
           }
         });
+      };
+
+      this._scanSettingsMenus = scanPanels;
+      scanPanels();
+
+      let scanTimer = null;
+      const scheduleScan = () => {
+        if (scanTimer) return;
+        scanTimer = setTimeout(() => {
+          scanTimer = null;
+          scanPanels();
+        }, 120);
+      };
+
+      const observer = new MutationObserver(() => {
+        scheduleScan();
       });
 
-      observer.observe(document.body, { childList: true, subtree: true });
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
 
     async ensureSidebarFolderTree(navContainer) {
@@ -4292,10 +5153,8 @@
         if (btnAdd) {
           btnAdd.addEventListener('click', async (e) => {
             e.stopPropagation();
-            const name = prompt('Введите название новой корневой папки:');
-            if (name && name.trim()) {
-              const newFolder = await AISFolderManager.createFolder(name.trim(), '#1a73e8', null);
-              driveSync.triggerAutoSync();
+            const newFolder = await this._promptCreateFolder(null);
+            if (newFolder) {
               await this.onFolderSelected(newFolder.id);
             }
           });
@@ -4312,21 +5171,19 @@
                 e.preventDefault();
                 const folders = await db.getAllFolders();
                 const current = folders.find((f) => f.id === folderId);
-                if (current) {
-                  const newName = prompt('Новое название папки:', current.name);
-                  if (newName && newName.trim() && newName.trim() !== current.name) {
-                    await AISFolderManager.renameFolder(folderId, newName.trim());
-                    driveSync.triggerAutoSync();
-                    await this.renderSidebarTreeContent();
-                    await this.renderBreadcrumbs();
-                  }
+                if (await this._promptRenameFolder(current)) {
+                  await this.renderSidebarTreeContent();
+                  await this.renderBreadcrumbs();
                 }
               }
             }
           });
         }
 
-        window.addEventListener('resize', () => this.adjustTreeElasticHeight());
+        if (!this._resizeBound) {
+          this._resizeBound = true;
+          window.addEventListener('resize', () => this.adjustTreeElasticHeight());
+        }
 
         await this.renderSidebarTreeContent();
       } else {
@@ -4347,14 +5204,16 @@
       const content = document.getElementById('ais-sb-tree-content');
       if (!content) return;
       const rect = content.getBoundingClientRect();
-      const bottomBar = document.querySelector('ms-account-switcher, .account-switcher-button, nav ms-nav-footer, .nav-footer');
+      const footerCandidates = document.querySelectorAll(
+        'div.bottom-actions, ms-navbar-footer, ms-account-switcher, .account-switcher-button, nav ms-nav-footer, .nav-footer'
+      );
       let bottomLimit = window.innerHeight - 20;
-      if (bottomBar) {
-        const bRect = bottomBar.getBoundingClientRect();
-        if (bRect.top > rect.top + 60) {
-          bottomLimit = bRect.top - 12;
+      footerCandidates.forEach((el) => {
+        const bRect = el.getBoundingClientRect();
+        if (bRect.height > 0 && bRect.top > rect.top + 60) {
+          bottomLimit = Math.min(bottomLimit, bRect.top - 12);
         }
-      }
+      });
       const calculatedHeight = Math.max(100, Math.floor(bottomLimit - rect.top));
       content.style.maxHeight = `${calculatedHeight}px`;
     }
@@ -4364,10 +5223,10 @@
       if (!content) return;
 
       const folders = await db.getAllFolders();
-      const prompts = (await db.getAllPrompts()).filter((p) => p.title !== SYNC_PROMPT_TITLE);
+      const prompts = await db.getUserPrompts();
 
       const totalCount = prompts.length;
-      const unassignedCount = prompts.filter((p) => !p.folderId).length;
+      const unassignedCount = AISFolderManager.getUnsortedPrompts(folders, prompts).length;
       const folderTree = AISFolderManager.buildFolderTree(folders, prompts);
 
       let html = '';
@@ -4415,7 +5274,7 @@
                 ` : `
                   <span class="ais-sb-chevron-spacer"></span>
                 `}
-                <span class="ais-sb-name">${node.name}</span>
+                <span class="ais-sb-name">${AISFolderManager.escapeHtml(node.name)}</span>
                 <span class="ais-sb-count">${node.totalCount}</span>
               </div>
             `;
@@ -4556,21 +5415,16 @@
 
       menu.querySelector('#ais-ctx-add-sub')?.addEventListener('click', async () => {
         closeMenu();
-        const subName = prompt(`Создать подпапку внутри "${current.name}":`);
-        if (subName && subName.trim()) {
-          const newSub = await AISFolderManager.createFolder(subName.trim(), current.color || '#1a73e8', current.id);
+        const newSub = await this._promptCreateFolder(current.id, current.name, current.color || DEFAULT_FOLDER_COLOR);
+        if (newSub) {
           this.expandedFolderIds.add(current.id);
-          driveSync.triggerAutoSync();
           await this.onFolderSelected(newSub.id);
         }
       });
 
       menu.querySelector('#ais-ctx-rename')?.addEventListener('click', async () => {
         closeMenu();
-        const newName = prompt('Новое название папки:', current.name);
-        if (newName && newName.trim() && newName.trim() !== current.name) {
-          await AISFolderManager.renameFolder(current.id, newName.trim());
-          driveSync.triggerAutoSync();
+        if (await this._promptRenameFolder(current)) {
           await this.renderSidebarTreeContent();
           await this.renderBreadcrumbs();
         }
@@ -4578,32 +5432,27 @@
 
       menu.querySelector('#ais-ctx-color')?.addEventListener('click', async () => {
         closeMenu();
-        const newColor = prompt('Цвет папки (HEX, например #1a73e8, #ea4335, #34a853, #fbbc04):', current.color || '#1a73e8');
+        const newColor = prompt('Цвет папки (HEX, например #1a73e8, #ea4335, #34a853, #fbbc04):', current.color || DEFAULT_FOLDER_COLOR);
         if (newColor && newColor.trim()) {
           await AISFolderManager.setFolderColor(current.id, newColor.trim());
-          driveSync.triggerAutoSync();
           await this.renderSidebarTreeContent();
         }
       });
 
       menu.querySelector('#ais-ctx-delete')?.addEventListener('click', async () => {
         closeMenu();
-        if (confirm(`Удалить папку "${current.name}"? Диалоги из нее останутся, но потеряют привязку.`)) {
-          await AISFolderManager.deleteFolder(current.id);
+        if (await this._confirmDeleteFolder(current)) {
           if (this.libSelectedFolderId === current.id) {
             this.libSelectedFolderId = 'all';
           }
-          driveSync.triggerAutoSync();
           await this.onFolderSelected(this.libSelectedFolderId);
         }
       });
 
       menu.querySelector('#ais-ctx-new-folder')?.addEventListener('click', async () => {
         closeMenu();
-        const name = prompt('Введите название новой корневой папки:');
-        if (name && name.trim()) {
-          const newFolder = await AISFolderManager.createFolder(name.trim(), '#1a73e8', null);
-          driveSync.triggerAutoSync();
+        const newFolder = await this._promptCreateFolder(null);
+        if (newFolder) {
           await this.onFolderSelected(newFolder.id);
         }
       });
@@ -4624,12 +5473,12 @@
       this.libSelectedFolderId = folderId;
       await this.renderSidebarTreeContent();
 
-      const isLibrary = window.location.pathname.includes('/library') || window.location.pathname.endsWith('/prompts');
+      const isLibrary = isLibraryPage();
       if (isLibrary) {
-        const table = document.querySelector('table.library-table, table[role="table"]');
+        const table = document.querySelector(SEL_TABLE);
         await this.renderBreadcrumbs();
         if (table) {
-          await this.applyLibraryFilter(table);
+          await this.applyLibraryFilter(table, true);
         }
       } else {
         window.location.href = '/library';
@@ -4639,34 +5488,19 @@
 
 
     async refreshLibraryIntegration() {
-      const isLibrary = window.location.pathname.includes('/library') || window.location.pathname.endsWith('/prompts');
+      const isLibrary = isLibraryPage();
       if (!isLibrary) return;
 
-      const table = document.querySelector('table.library-table, table[role="table"]');
+      const table = document.querySelector(SEL_TABLE);
       if (!table) return;
 
-      // Clean up any legacy two-pane container or explorer if lingering
-      const legacyTwoPane = document.getElementById('ais-lib-two-pane-container');
-      if (legacyTwoPane) {
-        if (legacyTwoPane.parentElement && table.parentElement === document.getElementById('ais-lib-table-mount')) {
-          legacyTwoPane.parentElement.insertBefore(table, legacyTwoPane);
-        }
-        legacyTwoPane.remove();
-      }
-      const legacyExp = document.getElementById('ais-lib-explorer');
-      if (legacyExp) legacyExp.remove();
-      const legacySidebar = document.getElementById('ais-lib-sidebar');
-      if (legacySidebar) legacySidebar.remove();
-      const legacySwitcher = document.getElementById('ais-lib-mode-switcher');
-      if (legacySwitcher) legacySwitcher.remove();
-
-      // 1. Ensure Cloud Status Pill in the top toolbar
+      // 1. Ensure Cloud Status Dot in the top toolbar
       this.ensureCloudStatusWidget();
 
       // 2. Ensure native search hook is active on the search input
       this.ensureNativeSearchHook();
 
-      // 3. Ensure Library Top Bar (Breadcrumbs & Scope Strip) above table
+      // 3. Ensure Library Top Bar (Breadcrumbs & Search Count Badge) above table
       this.ensureLibraryTopBar(table);
 
       // 4. Apply current filters
@@ -4674,12 +5508,6 @@
     }
 
     ensureCloudStatusWidget() {
-      const oldPill = document.getElementById('ais-cloud-status-widget');
-      if (oldPill) oldPill.remove();
-
-      const oldDriveWidget = document.getElementById('ais-cloud-drive-widget');
-      if (oldDriveWidget) oldDriveWidget.remove();
-
       // Locate ms-library-search-bar (the top-level search component in toolbar)
       const searchBar = document.querySelector('ms-library-search-bar') ||
                         document.querySelector('ms-input-field')?.closest('ms-library-search-bar') ||
@@ -4687,30 +5515,20 @@
 
       const toolbarRow = searchBar?.parentElement || document.querySelector('.toggle-group')?.parentElement;
 
-      // Locate the native Google Drive icon element
-      let nativeDriveBtn = null;
-      if (searchBar && searchBar.previousElementSibling) {
-        let prev = searchBar.previousElementSibling;
-        while (prev && prev.id === 'ais-cloud-drive-dot') {
-          prev = prev.previousElementSibling;
-        }
-        if (prev && !prev.classList?.contains('toggle-group')) {
-          nativeDriveBtn = prev;
-        }
-      }
-
-      if (!nativeDriveBtn && toolbarRow) {
-        nativeDriveBtn = toolbarRow.querySelector(
-          'button[aria-label*="Drive" i], button[aria-label*="диск" i], button[title*="Drive" i], button[title*="диск" i], a[aria-label*="Drive" i]'
-        );
-      }
-
       let driveDot = document.getElementById('ais-cloud-drive-dot');
       if (!driveDot) {
+        const hasSync = !!GM_getValue('ais_last_sync_timestamp', null);
+        const initState = driveSync.lastSyncStatus === 'error' ? 'error' :
+                          driveSync.lastSyncStatus === 'syncing' ? 'syncing' :
+                          (driveSync.lastSyncStatus === 'saved' || hasSync) ? 'saved' : 'idle';
+        const initTitle = initState === 'saved' ? 'Синхронизировано' :
+                          initState === 'syncing' ? 'Синхронизация...' :
+                          initState === 'error' ? 'Ошибка синхронизации' :
+                          'Синхронизация еще не выполнялась';
         driveDot = document.createElement('span');
         driveDot.id = 'ais-cloud-drive-dot';
-        driveDot.className = 'ais-cloud-drive-dot saved';
-        driveDot.title = 'Google Drive: Синхронизировано (кликните для настроек)';
+        driveDot.className = 'ais-cloud-drive-dot ' + initState;
+        driveDot.title = `Google Drive: ${initTitle} (кликните для настроек)`;
         driveDot.addEventListener('click', (e) => {
           e.stopPropagation();
           this.currentTab = 'settings';
@@ -4723,6 +5541,11 @@
         toolbarRow.style.flexWrap = 'nowrap';
         toolbarRow.style.alignItems = 'center';
         toolbarRow.style.overflow = 'visible';
+        const headerActions = toolbarRow.querySelector('.header-actions');
+        if (headerActions) {
+          headerActions.style.marginLeft = 'auto';
+          headerActions.style.flexShrink = '0';
+        }
       }
 
       // Position the dot and mount scope filters directly under searchBar
@@ -4757,13 +5580,13 @@
               <span class="ais-scope-indicator-dot"></span>
               <span>Ответы Gemini</span>
             </button>
-            <button type="button" class="ais-scope-dot-btn ${this.searchScopes.searchThinking ? 'active' : ''}" data-scope="searchThinking" title="Искать в блоках размышлений">
+            <button type="button" class="ais-scope-dot-btn ${this.searchScopes.searchThought ? 'active' : ''}" data-scope="searchThought" title="Искать в блоках размышлений">
               <span class="ais-scope-indicator-dot"></span>
               <span>Размышления</span>
             </button>
           `;
           searchWrapper.appendChild(scopeRow);
-          const table = document.querySelector('table.library-table, table[role="table"]');
+          const table = document.querySelector(SEL_TABLE);
           this.setupScopeStripEvents(scopeRow, table);
         } else if (scopeRow.parentElement !== searchWrapper) {
           searchWrapper.appendChild(scopeRow);
@@ -4803,12 +5626,10 @@
           e.stopPropagation();
           const scopeKey = btn.getAttribute('data-scope');
           if (!scopeKey) return;
-          this.searchScopes[scopeKey] = !this.searchScopes[scopeKey];
-          btn.classList.toggle('active', this.searchScopes[scopeKey]);
-          GM_setValue(`ais_scope_${scopeKey}`, this.searchScopes[scopeKey]);
+          this.setSearchScope(scopeKey, !this.searchScopes[scopeKey]);
 
-          const targetTable = table || document.querySelector('table.library-table, table[role="table"]');
-          const searchInput = document.querySelector('div.input-container input') || document.querySelector('input[aria-label="Search"]');
+          const targetTable = table || document.querySelector(SEL_TABLE);
+          const searchInput = findSearchInput();
           const query = (searchInput?.value || this.libSearchQuery || '').trim();
           if (query && targetTable) {
             await this.triggerDeepSearch(query, targetTable);
@@ -4818,7 +5639,7 @@
     }
 
     ensureNativeSearchHook() {
-      const searchInput = document.querySelector('div.input-container input') || document.querySelector('input[aria-label="Search"]');
+      const searchInput = findSearchInput();
       if (!searchInput || searchInput._ais_hooked) return;
 
       searchInput._ais_hooked = true;
@@ -4829,7 +5650,7 @@
         const query = searchInput.value.trim();
 
         this.libSearchTimeout = setTimeout(async () => {
-          const table = document.querySelector('table.library-table, table[role="table"]');
+          const table = document.querySelector(SEL_TABLE);
           await this.triggerDeepSearch(query, table);
         }, 150);
       }, true);
@@ -4844,7 +5665,8 @@
 
     updateNativeSearchStatusBadge(count, query = '') {
       let badge = document.getElementById('ais-lib-search-status-badge');
-      const container = document.querySelector('div.input-container, .input-wrapper');
+      const topBar = document.getElementById('ais-lib-top-bar');
+      const container = topBar || document.querySelector('div.input-container, .input-wrapper');
       if (!container) return;
 
       if (count === null || !query) {
@@ -4857,6 +5679,8 @@
         badge.id = 'ais-lib-search-status-badge';
         badge.className = 'ais-lib-search-badge';
         container.appendChild(badge);
+      } else if (badge.parentElement !== container) {
+        container.appendChild(badge);
       }
 
       badge.innerHTML = `
@@ -4865,7 +5689,7 @@
       `;
 
       badge.querySelector('#ais-lib-clear-search-btn')?.addEventListener('click', () => {
-        const searchInput = document.querySelector('div.input-container input') || document.querySelector('input[aria-label="Search"]');
+        const searchInput = findSearchInput();
         if (searchInput) {
           searchInput.value = '';
           searchInput.dispatchEvent(new Event('input', { bubbles: true }));
@@ -4877,7 +5701,7 @@
       this.libSearchQuery = (query || '').trim();
 
       if (this.libSearchQuery) {
-        const results = await AISSearchEngine.searchIndexed(this.libSearchQuery, this.searchScopes);
+        const results = await AISSearchEngine.search(this.libSearchQuery, this.searchScopes);
         this.libSearchResults = new Map(results.map((r) => [r.id, r]));
         this.updateNativeSearchStatusBadge(results.length, this.libSearchQuery);
       } else {
@@ -4886,7 +5710,7 @@
       }
 
       if (table) {
-        await this.applyLibraryFilter(table);
+        await this.applyLibraryFilter(table, true);
       }
     }
 
@@ -4906,9 +5730,9 @@
           const isLast = i === path.length - 1;
           html += ` <span class="ais-breadcrumb-sep">/</span> `;
           if (isLast) {
-            html += `<span class="ais-breadcrumb-item current">${p.name}</span>`;
+            html += `<span class="ais-breadcrumb-item current">${AISFolderManager.escapeHtml(p.name)}</span>`;
           } else {
-            html += `<span class="ais-breadcrumb-item" data-crumb-id="${p.id}">${p.name}</span>`;
+            html += `<span class="ais-breadcrumb-item" data-crumb-id="${AISFolderManager.escapeHtml(p.id)}">${AISFolderManager.escapeHtml(p.name)}</span>`;
           }
         }
       }
@@ -4923,12 +5747,23 @@
       });
     }
 
-    async applyLibraryFilter(table) {
+    async applyLibraryFilter(table, force = false) {
       if (this.isFilteringLibraryTable) return;
+      const rows = table.querySelectorAll('tbody tr, tr.mat-mdc-row');
+      const firstHref = rows.length > 0 ? (rows[0].querySelector('a[href*="/prompts/"]')?.getAttribute('href') || '') : '';
+      const lastHref = rows.length > 1 ? (rows[rows.length - 1].querySelector('a[href*="/prompts/"]')?.getAttribute('href') || '') : firstHref;
+      const resCount = this.libSearchResults ? this.libSearchResults.size : -1;
+      const filterKey = `${rows.length}|${firstHref}|${lastHref}|${this.libSelectedFolderId}|${this.libSearchQuery}|${resCount}|${this.showFolderTags}|${db.changeVersion}`;
+
+      if (!force && this._lastFilterKey === filterKey) {
+        return;
+      }
+
       this.isFilteringLibraryTable = true;
 
       try {
         const folders = await db.getAllFolders();
+        const folderMap = new Map(folders.map((f) => [f.id, f]));
         const prompts = await db.getAllPrompts();
         const promptFolderMap = new Map(prompts.map((p) => [p.id, p.folderId]));
 
@@ -4938,13 +5773,11 @@
           allowedFolderIds.add(this.libSelectedFolderId);
         }
 
-        const rows = table.querySelectorAll('tbody tr, tr.mat-mdc-row');
-
         for (const row of rows) {
           const link = row.querySelector('a[href*="/prompts/"]');
           if (!link) continue;
 
-          const pId = link.getAttribute('href')?.split('/prompts/')[1]?.split('?')[0];
+          const pId = extractPromptId(link.getAttribute('href'));
           if (!pId) continue;
 
           let matchesSearch = true;
@@ -4957,7 +5790,7 @@
           let matchesFolder = true;
           const pFolderId = promptFolderMap.get(pId) || null;
           if (this.libSelectedFolderId === 'unassigned') {
-            matchesFolder = !pFolderId;
+            matchesFolder = !pFolderId || !folderMap.has(pFolderId);
           } else if (allowedFolderIds) {
             matchesFolder = pFolderId && allowedFolderIds.has(pFolderId);
           }
@@ -4971,22 +5804,17 @@
               if (!snippetEl) {
                 snippetEl = document.createElement('div');
                 snippetEl.className = 'ais-row-match-chip';
-                const titleWrap = row.querySelector('.ais-row-title-wrap');
-                if (titleWrap) {
-                  titleWrap.appendChild(snippetEl);
-                } else {
-                  link.parentElement?.appendChild(snippetEl);
-                }
+                link.parentElement?.appendChild(snippetEl);
               }
-              const tagLabel = searchMatchItem.badge ? searchMatchItem.badge.replace(/^\[|\]$/g, '') : 'Match';
-              snippetEl.innerHTML = `<span class="ais-row-match-tag">${tagLabel}</span>${AISSearchEngine.highlightSnippet(searchMatchItem.snippet, this.libSearchQuery)}`;
+              const tagLabel = AISFolderManager.escapeHtml(searchMatchItem.badge || 'Match');
+              snippetEl.innerHTML = `<span class="ais-row-match-tag">${tagLabel}</span>${searchMatchItem.snippet}`;
             } else if (snippetEl) {
               snippetEl.remove();
             }
 
             // Folder Badge in Row (Only in "All chats" view; hidden when inside a specific folder)
             if (this.libSelectedFolderId === 'all') {
-              this.ensureRowFolderBadge(row, pId, pFolderId, folders, table);
+              this.ensureRowFolderBadge(row, pId, pFolderId, folders, folderMap, table);
             } else {
               this.removeRowFolderBadge(row);
             }
@@ -4994,6 +5822,7 @@
             row.style.setProperty('display', 'none', 'important');
           }
         }
+        this._lastFilterKey = filterKey;
       } finally {
         this.isFilteringLibraryTable = false;
       }
@@ -5004,7 +5833,7 @@
       if (badge) badge.remove();
     }
 
-    ensureRowFolderBadge(row, promptId, folderId, folders, table) {
+    ensureRowFolderBadge(row, promptId, folderId, folders, folderMap, table) {
       let badge = row.querySelector('.ais-row-folder-badge');
       let metaRight = row.querySelector('.ais-row-meta-right');
 
@@ -5013,7 +5842,7 @@
         return;
       }
 
-      const folder = folders.find((f) => f.id === folderId);
+      const folder = folderMap.get(folderId);
       if (!folder) {
         if (badge) badge.remove();
         return;
@@ -5021,15 +5850,6 @@
 
       const nameCell = row.querySelector('td.cdk-column-name, td.mat-column-name');
       if (!nameCell) return;
-
-      // Clean up legacy wrapper if lingering from older versions
-      const oldTitleWrap = nameCell.querySelector('.ais-row-title-wrap');
-      if (oldTitleWrap) {
-        while (oldTitleWrap.firstChild) {
-          nameCell.insertBefore(oldTitleWrap.firstChild, oldTitleWrap);
-        }
-        oldTitleWrap.remove();
-      }
 
       // Locate native "Created by you" (div.sub-text.subtitle-line)
       const subText = nameCell.querySelector('.sub-text, .subtitle-line');
@@ -5065,6 +5885,7 @@
       }
 
       const name = folder.name;
+      const safeName = AISFolderManager.escapeHtml(name);
 
       badge.title = `Папка: ${name} (кликните, чтобы переместить)`;
       badge.innerHTML = `
@@ -5073,7 +5894,7 @@
             <path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/>
           </svg>
         </span>
-        <span class="ais-row-folder-name">${name}</span>
+        <span class="ais-row-folder-name">${safeName}</span>
       `;
 
       if (!badge._ais_click_attached) {
@@ -5100,31 +5921,19 @@
 
       const trimmed = chosenName.trim();
       if (!trimmed) {
-        await db.updatePromptFolder(promptId, null);
+        await AISFolderManager.assignPromptToFolder(promptId, null);
       } else {
         let target = folders.find((f) => f.name.toLowerCase() === trimmed.toLowerCase());
         if (!target) {
-          target = await AISFolderManager.createFolder(trimmed, '#1a73e8', null);
+          target = await AISFolderManager.createFolder(trimmed, DEFAULT_FOLDER_COLOR, null);
         }
-        await db.updatePromptFolder(promptId, target.id);
+        await AISFolderManager.assignPromptToFolder(promptId, target.id);
       }
 
-      driveSync.triggerAutoSync();
       await this.renderSidebarTreeContent();
       await this.renderBreadcrumbs();
       if (table) {
-        await this.applyLibraryFilter(table);
-      }
-    }
-
-    showAllLibraryRows(table) {
-      const rows = table.querySelectorAll('tbody tr, tr.mat-mdc-row');
-      for (const row of rows) {
-        row.style.removeProperty('display');
-        const snippetEl = row.querySelector('.ais-row-match-chip, .ais-lib-search-snippet');
-        if (snippetEl) snippetEl.remove();
-        const badge = row.querySelector('.ais-row-folder-badge, .ais-lib-folder-tag, .ais-lib-folder-pill');
-        if (badge) badge.remove();
+        await this.applyLibraryFilter(table, true);
       }
     }
 
@@ -5138,8 +5947,8 @@
     }
 
     async refreshDialogHeader(force = false) {
-      const match = window.location.pathname.match(/\/prompts\/([a-zA-Z0-9_-]+)/);
-      if (!match) {
+      const hasPromptPath = /\/prompts\/([a-zA-Z0-9_-]+)/.test(window.location.pathname);
+      if (!hasPromptPath) {
         const existing = document.getElementById('ais-active-chat-folder-bar');
         if (existing) existing.remove();
         this.currentHeaderPromptId = null;
@@ -5147,8 +5956,8 @@
         return;
       }
 
-      const promptId = match[1];
-      if (promptId === 'new_chat') return;
+      const promptId = extractPromptId(window.location.pathname);
+      if (!promptId) return;
 
       const titleContainer = document.querySelector('.page-title, .prompt-title-container, ms-prompt-switcher');
       if (!titleContainer) return;
@@ -5190,7 +5999,7 @@
       this.isCreatingHeaderFolder = false;
 
       const options = AISUIManager.buildFolderSelectOptions(folders, promptData?.folderId, true);
-      const parentOptions = `<option value="">(В корень)</option>` + AISUIManager.buildFolderSelectOptions(folders, promptData?.folderId || '');
+      const parentOptions = AISUIManager.buildFolderSelectOptions(folders, promptData?.folderId || '', false, '(В корень)');
 
       folderBar.innerHTML = `
         <span style="font-size: 14px;">📁</span>
@@ -5285,7 +6094,7 @@
           confirmBtn.disabled = true;
           input.disabled = true;
           const parentId = parentSelect?.value || null;
-          const newFolder = await AISFolderManager.createFolder(name, '#1a73e8', parentId);
+          const newFolder = await AISFolderManager.createFolder(name, DEFAULT_FOLDER_COLOR, parentId);
           await AISFolderManager.assignPromptToFolder(promptId, newFolder.id);
           this.refreshFolderCounts();
           await this.refreshDialogHeader(true);

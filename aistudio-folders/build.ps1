@@ -54,8 +54,8 @@ try {
         Write-Host "==> Creating source archive: $ZipName..." -ForegroundColor Yellow
 
         $excludeNames = @("archives", ".git", "aistudio_prompts_catalog.json", "aistudio_sorted_folders.json")
-        $filesToZip = Get-ChildItem -Path $ScriptDir -Exclude $excludeNames | Where-Object {
-            $_.Name -notlike "*.zip" -and $_.Name -notlike "*.jsonl" -and $_.Name -ne "aistudio_prompts_catalog.json" -and $_.Name -ne "aistudio_sorted_folders.json"
+        $filesToZip = Get-ChildItem -Path $ScriptDir | Where-Object {
+            $_.Name -notin $excludeNames -and $_.Name -notlike "*.zip" -and $_.Name -notlike "*.jsonl"
         }
 
         Compress-Archive -Path $filesToZip.FullName -DestinationPath $ZipPath -Force

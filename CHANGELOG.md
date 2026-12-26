@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [aistudio-folders - 1.10.5] - 2026-12-26
+### Fixed
+- **Поиск и фильтры (`v1.10.5`):** объединены `filterOptions` и `searchScopes` с исправлением рассинхрона ключей `GM_getValue`/`GM_setValue` (`ais_search_<key>`), убран двойной вызов `highlightSnippet()` в `/library` (ломавший `<mark>`), добавлено экранирование `tagLabel` и удалён мёртвый `.replace(/^\[|\]$/g, '')`.
+- **Шапка диалога, тема и sync (`v1.10.5`):** убран дублирующийся `<option value="">` в `buildFolderSelectOptions()`/`renderHeaderFolderBar()`, сведены `activePushPromise`/`activePullPromise` к единому `activeSyncPromise`, добавлены `--ais-pill-bg` / `--ais-pill-hover-bg` в светлую тему, убран лишний `syncPromptsFromDom()` в `renderSettingsView()`.
+- **Накопительные фиксы (`v1.9.1`–`v1.10.4`):** Firefox `exportFunction` (`allowCrossOriginArguments: true`), безопасная запись `AIS_SYNC_PAYLOAD::` строго в `chunk[0]`, интеграция настроек в основное меню `⚙️ Settings` (`settings-menu` / `[data-test-id="user-settings-menu"]`), восстановление `setFolderColor()`, экранирование HTML, защита `resize`-слушателя и начальный статус точки Drive.
+
+### Added
+- **Накопительный функционал (`v1.9.0`–`v1.10.0`):** переключатель модальностей `Images / Video / Audio / Decisions` в `EXPLORE`, AI-каталогизация неотсортированных диалогов (экспорт промпта → валидация JSON с предпросмотром → применение) и быстрый пункт в меню `⚙️ Settings`.
+
+### Changed
+- **DRY/KISS-рефакторинг и производительность (`v1.10.5`):** вынесены общие константы/хелперы (`RPC_HOST`, `SYNC_PAYLOAD_PREFIX`, `DEFAULT_FOLDER_COLOR`, `isLibraryPage()`, `isSyncPromptTitle()`, `extractPromptId()`, `parseRpcJson()`, `_req()`, `upsertPromptListItems()`, `parseRpcMeta()`, `_walkSyncPayload()`, `_makeFolder()`, `_updateFolder()`, `switchTab()`, `_formatIndexStats()`, `_promptCreateFolder()`, `_promptRenameFolder()`, `_confirmDeleteFolder()`), пакетные транзакции IDB (`deleteFolders()`, `applyStructureSnapshot()`), `folderMap` в `/library`, дебаунс 120 мс в `MutationObserver` меню шестерёнки и упрощённый фильтр исключений в `build.ps1`.
+
+### Removed
+- Неиспользуемые `AISDriveSync.lastSyncMessage`, параметр `options.folderId` в `AISSearchEngine.search()`, дубль `filterOptions`/`searchThinking` и мёртвый код из `v1.10.4`.
+
 ## [aistudio-folders - 1.8.9] - 2026-10-11
 ### Fixed
 - **Bypass CSP in Firefox & Chromium**: added `// @inject-into content` to run in isolated Content Script context, eliminating inline script CSP blocks (`script-src-elem`).

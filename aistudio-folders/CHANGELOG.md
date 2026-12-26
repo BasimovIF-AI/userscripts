@@ -5,6 +5,132 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.0.0/),
 и проект придерживается [Семантического версионирования (SemVer)](https://semver.org/lang/ru/).
 
+## [1.10.5] - 2026-12-26
+
+### Fixed
+- **Сохранение фильтров поиска между перезагрузками:** устранено расхождение ключей `GM_getValue`/`GM_setValue` в обоих интерфейсах поиска (ранее читались `ais_search_user` / `ais_scope_title`, а записывались `ais_searchUser` / `ais_scope_searchTitle`). Состояние `filterOptions` и `searchScopes` объединено в единый `this.searchScopes` (`searchTitle`, `searchUser`, `searchModel`, `searchThought`) с общими ключами `ais_search_<key>` и двусторонней синхронизацией чекбоксов модального окна и точечных фильтров в `/library`.
+- **Битый HTML в сниппетах поиска таблицы `/library`:** убран повторный вызов `AISSearchEngine.highlightSnippet()` в `applyLibraryFilter()`, который повторно экранировал готовый `<mark class="ais-highlight">` в `&lt;mark ...&gt;`; добавлено экранирование `tagLabel` и удалён мёртвый `.replace(/^\[|\]$/g, '')`.
+- **Дублирующийся пустой пункт `<option value="">` в шапке диалога:** в `AISUIManager.buildFolderSelectOptions()` добавлен параметр `emptyLabel`, и `renderHeaderFolderBar()` теперь формирует один пункт `(В корень)` вместо `(В корень)` + `(Без папки)`.
+- **Гонка между параллельными `pushToDrive()` и `pullFromDrive()`:** два раздельных промиса (`activePushPromise` / `activePullPromise`) сведены к единому `activeSyncPromise`, корректно сериализующему любые операции синхронизации; в `pullFromDrive()` также синхронизируется статус `syncing`.
+- **Отсутствующие переменные темы для светлого оформления:** в `:root` / `.ais-theme-light` добавлены `--ais-pill-bg: #f1f3f4` и `--ais-pill-hover-bg: #e8eaed`.
+- **Лишний вызов `syncPromptsFromDom()` в `renderSettingsView()`:** убран дубль вызова при открытии модалки (предотвращавший также повторное заполнение базы сразу после «Очистить локальную базу»).
+
+### Changed
+- **DRY-унификация и удаление дублей:**
+  - Вынесены константы и хелперы `RPC_HOST`, `SYNC_PAYLOAD_PREFIX`, `DEFAULT_FOLDER_COLOR`, `isLibraryPage()`, `isSyncPromptTitle()`, `extractPromptId()`, `parseRpcJson()`.
+  - В `AISDatabase` добавлен хелпер `_req()`.
+  - В `AISApiClient` выделен `upsertPromptListItems()` (переиспользуется в `fetchPromptList()` и `handleApiResponse()`; `fetchPromptList()` теперь тоже обновляет `driveSync.syncPromptId`).
+  - В `AISParser` выделены `parseRpcMeta()` (для `parseConversation()` и `parsePromptList()`) и `_walkSyncPayload()` (вместо дубля рекурсивного обхода `AIS_SYNC_PAYLOAD::`).
+  - В `AISDriveSync` упрощены `findSyncPromptId()` и `createSyncPrompt()` через локальные хелперы `matchSyncId` и `fetchFirstSample`.
+  - В `AISFolderManager` выделены `_makeFolder()` и `_updateFolder()`; `exportStructure()` переиспользует расширенный `downloadTextFile(filename, text, mimeType)`.
+  - В `AISUIManager` добавлены `switchTab()`, `setSearchScope()`, `_syncSearchScopeControls()`, `_formatIndexStats()`, `_promptCreateFolder()`, `_promptRenameFolder()`, `_confirmDeleteFolder()`, а в `renderSettingsView()` объединён хелпер `exportCatalogPrompt()`.
+  - Везде переиспользуются существующие `getMergedPrompts()`, `getUnsortedPrompts()` (единый учёт осиротевших `folderId` во вкладке папок, сайдбаре и `/library`) и `buildFolderTree(folders, prompts)` (с `directCount` и `Map` счётчиков вместо O(F × P) `prompts.filter()`).
+  - В `UI_STYLES` объединён дублирующийся блок `.ais-breadcrumb-item`.
+  - В `build.ps1` упрощена фильтрация исключаемых файлов (`-notin $excludeNames`).
+- **Производительность (KISS / I/O):**
+  - Добавлены пакетные транзакции IndexedDB `AISDatabase.deleteFolders()` и `AISDatabase.applyStructureSnapshot()`, используемые в `AISFolderManager.deleteFolder()`, `importStructure()` и `AISDriveSync.pullFromDrive()` (одна транзакция вместо сотен и единственное чтение таблицы `prompts`).
+  - В `applyLibraryFilter()` / `ensureRowFolderBadge()` линейный `folders.find()` на каждую строку заменён на `folderMap` (`Map`).
+  - В `observeNativeSettingsMenu()` добавлен дебаунс 120 мс (`scheduleScan`) для `MutationObserver`, чтобы не сканировать DOM на каждом токене генерации ответа.
+
+### Removed
+- Неиспользуемое поле `AISDriveSync.lastSyncMessage` и неиспользуемый параметр `options.folderId` в `AISSearchEngine.search()`.
+- Дублирующееся свойство `AISUIManager.filterOptions` и устаревший алиас `searchThinking`.
+
+## [1.10.4] - 2026-12-26
+
+### Fixed
+- **Отсутствующий метод `AISFolderManager.setFolderColor()`:** реализован метод смены цвета папки (раньше пункт «Изменить цвет» в контекстном меню падал с `TypeError`).
+- **Экранирование пользовательских строк в HTML:** `AISFolderManager.escapeHtml()` применён в `buildFolderSelectOptions`, `executeSearch` (включая замену ошибочного `escapeRegExp(query)` при пустом результате и безопасное экранирование в `highlightSnippet`), `renderFolderList`, `renderFolderPrompts`, `renderSidebarTreeContent`, `renderBreadcrumbs` и `ensureRowFolderBadge`.
+- **Утечка `resize`-слушателя:** подписка `window.addEventListener('resize', ...)` в `ensureSidebarFolderTree()` защищена флагом `this._resizeBound`.
+- **Начальный статус точки Drive:** `#ais-cloud-drive-dot` стартует в реальном состоянии (`idle` / `saved` / `syncing` / `error`) вместо безусловного зелёного `saved`; добавлен стиль `.ais-cloud-drive-dot.idle`.
+- **Мёртвый селектор `#ais-settings-sync-dot`:** удалён из `updateCloudStatus()`.
+
+### Removed
+- **YAGNI-чистка мёртвого кода:** удалены write-only запись `AIS_LAST_RPC_BODY` в `localStorage`, неиспользуемый метод `showAllLibraryRows()`, лишний поиск `nativeDriveBtn`, прослойка `AISSearchEngine.searchIndexed()`, недостижимая ветка `else` в `createSyncPrompt()`, устаревший fallback `root[2]` в `pullFromDrive()`/`checkCloudSyncOnLoad()`, 6 неиспользуемых CSS-переменных (`--ais-accent`, `--ais-pill-active-bg`, `--ais-pill-active-color`, `--ais-dot-bg`, `--ais-cloud`, `--ais-cloud-bg`) и холостые legacy-зачистки каждые 800 мс (`ais-lib-two-pane-container`, `ais-lib-explorer`, `ais-lib-sidebar`, `ais-lib-mode-switcher`, `ais-sidebar-gear-entry`, `ais-cloud-status-widget`, `ais-cloud-drive-widget`, `.ais-row-title-wrap`).
+
+### Changed
+- **DRY-упрощение без смены архитектуры:**
+  - В `AISDatabase` добавлены `_withTx()` (единый обработчик транзакций и ошибок) и `getUserPrompts()` (вместо 9 повторов фильтрации `[AI Studio Enhancer Sync]`).
+  - В `AISParser` выделены `unwrapPromptRoot()` и `extractSyncPayloadData()` (переиспользуются в `createSyncPrompt`, `updateSyncPrompt`, `pullFromDrive`, `checkCloudSyncOnLoad`).
+  - Вынесены константы/хелпер `SEL_NAV`, `SEL_TABLE`, `findSearchInput()`.
+  - Добавлен общий метод `AISUIManager.applySidebarToggle()` для переключателей `BUILD/MANAGE`, `Images/Video/Audio/Decisions` и тегов папок (используется и в окне настроек, и в меню `⚙️`).
+  - Убраны дублирующиеся вызовы `driveSync.triggerAutoSync()` после методов `AISFolderManager`.
+
+## [1.10.3] - 2026-12-26
+
+### Fixed
+- **Меню `AI Studio Enhancer` не появлялось внутри нативной шестерёнки `⚙️ Settings` (`v1.10.2`):**
+  - В `observeNativeSettingsMenu()` добавлено распознавание основного меню по точным DOM-маркерам AI Studio (`mat-mdc-menu-panel.settings-menu` и `[data-test-id="user-settings-menu"]`) с сохранением отсева вложенных подменю (`products and apps` / `google antigravity`) и текстового резерва.
+  - `MutationObserver` расширен опцией `characterData: true` (устранена гонка, когда панель вставляется в DOM до записи текста в узлы).
+  - Логика проверки вынесена в `this._scanSettingsMenus()` и вызывается сразу при старте и на каждом тике `observeNavigation()` (800 мс) как страховка при повторном открытии или кэшировании панели.
+
+## [1.10.2] - 2026-12-25
+
+### Fixed
+- **Ошибка синхронизации Google Диска (`HTTP 400 Invalid value at 'prompt.chunked_prompt.chunks[0].create_time.seconds'`):**
+  - В `AISParser.findAndReplaceSyncPayload()` удалены опасный перебор вложенных массивов `turn[i][j]` (который пропускал строковое поле `chunk[0]` и перезаписывал `chunk[32]` = `create_time.seconds`) и слепой fallback `replaceAnyCandidate()`.
+  - Запись полезной нагрузки выполняется строго в существующий маркер `AIS_SYNC_PAYLOAD::...` либо в `chunk[0]` (`typeof c[0] === 'string'`) первого `user`-чанка (или первого текстового чанка).
+  - В `createSyncPrompt()` и `updateSyncPrompt()` добавлена явная проверка возвращаемого значения `findAndReplaceSyncPayload()` с информативной ошибкой при `false`.
+- **Дублирование меню в подменю `Other products → Products and apps`:**
+  - В `observeNativeSettingsMenu()` удалена слепая проверка `settingsBtn[aria-expanded="true"]`, исключены вложенные подменю (`products and apps` / `google antigravity`), инъекция ограничена содержимым основного меню настроек (`user settings`, `privacy policy`, `terms of service`, `send feedback`, `theme`, `keyboard`, `shortcuts`).
+
+### Added
+- **Прямой пункт `AI-каталогизация диалогов` в меню `⚙️ Settings`:** открывает вкладку настроек и автоматически прокручивает к карточке `#ais-catalog-card`.
+
+## [1.10.1] - 2026-12-25
+
+### Fixed
+- **Устранён `SyntaxError` при загрузке скрипта (`v1.10.0`):** удалены неэкранированные обратные кавычки ```` ``` ```` внутри шаблонной строки `container.innerHTML` в атрибуте `placeholder` поля `#ais-cat-response-text`.
+
+## [1.10.0] - 2026-12-25
+
+### Added
+- **AI-каталогизация неотсортированных диалогов (экспорт промпта → импорт JSON-ответа):**
+  - В `AISFolderManager` добавлены методы:
+    - `buildCatalogPrompt()` — формирует готовый промпт с текущей структурой папок (`id`, путь, счётчик) и списком неотсортированных диалогов (включая осиротевшие), с опциями включения фрагмента первого сообщения (до 180 символов) и разрешения новых папок (`newFolders`).
+    - `extractJsonPayload()` — устойчиво извлекает JSON из чистого ответа, блока ```` ```json ... ``` ```` или текста с пояснениями.
+    - `parseCatalogResponse()` — строгий валидатор и dry-run предпросмотр (проверка существования `promptId` и `folderId`, дедупликация новых папок, топологическая сортировка цепочек `tempId`, защита от циклов `parentId` и защита уже распределённых диалогов).
+    - `applyCatalogPlan()` — создаёт новые папки в топологическом порядке, назначает диалоги (сохраняя заголовки из `knownPrompts`), запускает единый `driveSync.triggerAutoSync()`.
+    - `copyTextToClipboard()` (с fallback на `textarea`) и `downloadTextFile()`.
+  - В **Настройки** добавлена карточка **«AI-каталогизация неотсортированных диалогов»**: копирование/скачивание промпта (`.txt`), загрузка ответа нейросети файлом (`.json` / `.txt`) или вставкой текста, предпросмотр плана и кнопка подтверждения применения.
+  - В **Папки и диалоги → Без папки** добавлена кнопка быстрого перехода `🤖 Каталогизировать через AI`.
+
+## [1.9.1] - 2026-12-25
+
+### Fixed
+- **Бесконечная загрузка чата и библиотеки в Firefox (`exportFunction` / Xray Vision):**
+  - В `safeExport()` добавлена опция `{ allowCrossOriginArguments: true }` при вызове `exportFunction(fn, win, ...)`.
+  - Полностью удалён сырой объект `arguments` и `.apply(this, arguments)` из `myFetch`, `myOpen`, `mySetHeader`, `mySend` — заменены на `...args` и прямые скалярные вызовы `.call(...)` с точным сохранением числа аргументов.
+  - Колбэки `fetchPromise.then(...)`, `clone.text().then(...)` и `addEventListener('load', ...)` экспортируются через `safeExport(..., win)` и изолированы в `try...catch` с однократным логированием предупреждений (`warnOnce`).
+  - Целевой scope для `safeExport` унифицирован на `win` (`unsafeWindow`).
+
+## [1.9.0] - 2026-12-25
+
+### Added
+- **Переключатель разделов `Images / Video / Audio / Decisions` в `EXPLORE`:**
+  - Добавлена настройка `ais_show_explore_modalities` (по умолчанию `false` — разделы скрыты для компактности, как `BUILD`/`MANAGE`, чтобы освободить ~135 px по вертикали под дерево папок; `Playground` и `History` всегда остаются видимыми).
+  - Метод `applyExploreModalitiesVisibility()` управляет видимостью элементов внутри `ms-playground-modality-nav` (исключая `a.playground-link` / `Playground`).
+  - Тумблеры добавлены как в окно настроек (**Настройки → Боковая панель навигации**), так и в нативное выпадающее меню шестерёнки `⚙️ Settings`.
+- **Стартовый диагностический лог:**
+  - При запуске скрипт выводит `[AIS Enhancer] Booting v1.9.0 (top=..., state=...)` для мгновенного контроля инъекции в DevTools.
+
+### Changed
+- **Адаптация под обновлённый интерфейс AI Studio (`v4-nav` / `ms-library`):**
+  - В `detectAiStudioTheme()` устаревший селектор `ms-library-page` заменён на `ms-library` (с резервом на прежний).
+  - В `observeNativeSettingsMenu()` селектор кнопки настроек сужен до `ms-settings-menu button[aria-label="Settings"], button[aria-label="Settings"]` (исключены ложные срабатывания на соседние кнопки в `ms-navbar-footer.v4-nav`).
+  - В `adjustTreeElasticHeight()` учитываются все видимые нижние контейнеры (`div.bottom-actions`, `ms-navbar-footer`, `ms-account-switcher`), исключая наезд дерева папок на ряд иконок `notifications/settings/search/key` и блок `ms-navbar-disclaimer` в открытом диалоге.
+  - В `div.header-container` библиотеки убран конфликтующий `margin-left: auto` у `.ais-search-wrapper` и назначен `margin-left: auto` у `.header-actions` — группа `All | My files | Shared | Drive | • | Search` остаётся плотно сгруппированной справа на одной линии с `History`, а отступы `.ais-cloud-drive-dot` ужаты (`2px / 6px`).
+  - Бейдж счётчика результатов `Найдено: N ✕` перенесён в правую часть `.ais-lib-top-bar` (`justify-content: space-between`), исключая конфликт с нативной кнопкой очистки `.search-bar-close-button` внутри `ms-library-search-bar`.
+- **Оптимизация фильтрации на больших библиотеках (800+ диалогов):**
+  - В `AISDatabase` добавлен счётчик изменений `changeVersion`, а в `applyLibraryFilter()` — грязная проверка `filterKey` (`rows.length | firstHref | lastHref | folderId | query | results | showFolderTags | changeVersion`). Повторные тики `setInterval(800ms)` не читают IndexedDB и не перебирают строки таблицы без фактических изменений.
+
+### Fixed
+- **Кроссбраузерный запуск и Xray Vision в Firefox 162 (Tampermonkey + Violentmonkey):**
+  - Добавлена нативная для Tampermonkey директива `// @sandbox JavaScript` рядом с `// @inject-into content` (Violentmonkey) и `// @noframes` для стабильного обхода CSP (`script-src-elem`) в обоих менеджерах.
+  - Перехватчик `win.fetch` переведён с `async` на обычную функцию с прямым возвратом нативного `Promise` страницы (устраняет `Permission denied to access property "then"` в Firefox Xray Vision).
+  - Нормализация заголовков `fetch` учитывает межконтекстный `win.Headers`, `forEach` и `win.Array.isArray`.
+  - Метаданные перехвата `XMLHttpRequest` перенесены с expando-полей экземпляра (`this._ais_url` / `this._ais_headers`) в `WeakMap` (совместимость со строгим режимом Xray Vision).
+
 ## [1.8.9] - 2026-10-11
 
 ### Fixed
